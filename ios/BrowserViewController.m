@@ -1096,7 +1096,9 @@ static NSString *const kVDPlayerUA =
     // re-issuing it as a PROGRAMMATIC load keeps the URL inside this web view:
     // iOS only performs the handoff for user-initiated link activations, and a
     // loadRequest arrives as WKNavigationTypeOther, so it cannot loop.
-    if (navigationAction.navigationType == WKNavigationTypeLinkActivated) {
+    // Main-frame only: a subframe (iframe) re-issue would be wrong.
+    if (navigationAction.navigationType == WKNavigationTypeLinkActivated
+        && navigationAction.targetFrame.isMainFrame) {
         NSString *host = url.host.lowercaseString;
         BOOL isYouTube = [host isEqualToString:@"youtube.com"] || [host hasSuffix:@".youtube.com"] ||
                          [host isEqualToString:@"youtu.be"]   || [host hasSuffix:@".youtu.be"];
