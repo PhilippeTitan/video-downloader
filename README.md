@@ -18,14 +18,14 @@ encountered so far, lives in [`AGENTS.md`](AGENTS.md).
 The short version:
 
 ```powershell
-git push origin main                                  # triggers the workflow
-gh run watch <RUN_ID> --exit-status --interval 15     # ~1–2 min
-gh run download <RUN_ID> -n VideoDownloader-ipa -D "tools\artifacts\verify\VideoDownloader-ipa"
-Copy-Item "tools\artifacts\verify\VideoDownloader-ipa\VideoDownloader.ipa" ".\VideoDownloader.ipa" -Force
+git push origin main                                            # triggers CI
+powershell -ExecutionPolicy Bypass -File tools\get-ipa.ps1      # wait + fetch + land in Downloads
 ```
 
-Then drag `VideoDownloader.ipa` into Sideloadly. Details of what CI runs are in
-`tools/build.sh`; the workflow itself is `.github/workflows/build-ipa.yml`.
+The script waits out the run (~1–2 min), pulls the artifact, and drops
+`VideoDownloader-<timestamp>.ipa` into your Downloads folder — ready for
+Sideloadly. Details of what CI runs are in `tools/build.sh`; the workflow itself
+is `.github/workflows/build-ipa.yml`.
 
 For quick UI iteration without a rebuild, use the [Expo Go dev server](#dev-server-expo-go) instead.
 

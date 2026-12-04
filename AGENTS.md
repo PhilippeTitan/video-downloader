@@ -6,7 +6,7 @@
 That install was paused in discovery and never resumed — GitHub Actions took over
 the same day. Any attempt to set up a local toolchain is wasted work.
 
-The loop is: **push → CI builds on a macOS runner → `gh run download` → Sideloadly.**
+The loop is: **push → CI builds on a macOS runner → `tools/get-ipa.ps1` → Sideloadly.**
 
 ```powershell
 # 1. commit + push (a push to main triggers the workflow)
@@ -14,20 +14,38 @@ git add -A
 git commit -m "type(scope): what changed"
 git push origin main
 
-# 2. watch it build (~1–2 min; Theos is cached after the first run)
+# 2. wait for CI, fetch the artifact, drop it in Downloads — one command
+powershell -ExecutionPolicy Bypass -File tools\get-ipa.ps1
+```
+
+That prints the path it landed at, e.g.
+`C:\Users\drato\Downloads\VideoDownloader-2026-12-04_104244.ipa`.
+
+Then: Sideloadly → drag that `.ipa` → Apple ID → Start → on the iPad trust the
+profile and enable Developer Mode.
+
+`tools/get-ipa.ps1` options: `-RunId <id>` for a specific run, `-NoWait` to fail
+instead of waiting out a running build. It downloads into a fresh temp dir each
+time (reusing one trips gh's `file exists` extraction error) and cleans up after.
+
+<details>
+<summary>Manual equivalent (if you'd rather run the steps yourself)</summary>
+
+```powershell
 gh run list --workflow=build-ipa.yml --limit 3
 gh run watch <RUN_ID> --exit-status --interval 15
 
-# 3. pull the artifact onto this machine
+# delete stale contents FIRST — gh has no -f and fails on "file exists"
 Remove-Item "tools\artifacts\verify\VideoDownloader-ipa\*" -Force -ErrorAction SilentlyContinue
 gh run download <RUN_ID> -n VideoDownloader-ipa -D "tools\artifacts\verify\VideoDownloader-ipa"
-
-# 4. hand to Sideloadly
-Copy-Item "tools\artifacts\verify\VideoDownloader-ipa\VideoDownloader.ipa" ".\VideoDownloader.ipa" -Force
 ```
 
-Then: Sideloadly → drag `.ipa` → Apple ID → Start → on the iPad trust the
-profile and enable Developer Mode.
+</details>
+
+> **Downloads naming:** the script writes `VideoDownloader-<timestamp>.ipa`, not
+> a fixed `VideoDownloader.ipa`. Overlord — the file-tending system on this
+> machine — sweeps the predictable name out of Downloads; timestamped names are
+> left alone. Don't "fix" this back to a stable name.
 
 ### The pipeline (what CI actually does)
 
@@ -52,7 +70,8 @@ Apple ID at install time. That is expected, not a bug.
   which GitHub rejects with `The configuration '…' is not supported` — the run
   dies in ~2s with no useful log. Use `macos-latest`.
 - **`gh run download` has no `-f` flag.** If a stale `.ipa` is already in the
-  target dir you get `error extracting … file exists`. Delete the contents first.
+  target dir you get `error extracting … file exists`. `get-ipa.ps1` sidesteps
+  this by using a fresh temp dir every run; if going manual, delete first.
 - **Never run `tools/inline.cjs` twice in a row.** It errors with
   `no <script>/<link> tags were inlined` because the first run already inlined
   them. Re-run `npm run build` first if you need to re-inline.
