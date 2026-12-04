@@ -15,6 +15,13 @@ static NSString *const kSafariDesktopUA =
 
 @interface BrowserViewController () <WKNavigationDelegate, WKScriptMessageHandler, NSURLSessionDownloadDelegate>
 @property (nonatomic, strong) NSMutableArray<WKWebView *> *tabs;
+// Chrome tab id -> its browsing WKWebView. The web UI is the source of truth
+// for the tab list and pushes it via `syncTabs`; this map keeps each tab's
+// live page (and its playback) alive across switches.
+@property (nonatomic, strong) NSMutableDictionary<NSString *, WKWebView *> *tabViewsById;
+// One process pool for every browsing view: tabs share the web content
+// process (less memory, instant warm cache) instead of spawning one each.
+@property (nonatomic, strong) WKProcessPool *sharedProcessPool;
 @property (nonatomic, assign) NSInteger activeTabIndex;
 @property (nonatomic, strong) ChromeWebView *chrome;
 @property (nonatomic, strong) NSURLSession *downloadSession;
@@ -42,6 +49,8 @@ static NSString *const kSafariDesktopUA =
 // On-device analysis: the shipped app has no HTTP server, so the shell fetches
 // the page and returns ytInitialPlayerResponse to the UI's TS extractor.
 - (void)analyzeURLString:(NSString *)urlString requestId:(NSString *)requestId;
+// Tab mirror: the chrome pushes its tab list (source of truth) via `syncTabs`.
+- (void)applySyncTabs:(NSDictionary *)payload;
 - (void)sendAnalyzeResult:(NSString *)requestId
                        ok:(BOOL)ok
              videoDetails:(NSDictionary *)details
@@ -94,6 +103,8 @@ static NSString *const kSafariDesktopUA =
     [super viewDidLoad];
     self.view.backgroundColor = UIColor.blackColor;
     self.tabs = [NSMutableArray array];
+    self.tabViewsById = [NSMutableDictionary dictionary];
+    self.sharedProcessPool = [WKProcessPool new];
     self.activeTabIndex = 0;
     self.taskJobMap = [NSMutableDictionary dictionary];
     self.jobTaskMap = [NSMutableDictionary dictionary];
@@ -149,6 +160,11 @@ static NSString *const kSafariDesktopUA =
     WKWebViewConfiguration *config = [WKWebViewConfiguration new];
     config.allowsInlineMediaPlayback = YES;
     config.mediaTypesRequiringUserActionForPlayback = WKAudiovisualMediaTypeNone;
+    // Every tab shares ONE web content process and the default data store, so
+    // cookies / cache / logins are common to all tabs (a tab switch never
+    // starts cold) and memory stays bounded instead of one process per tab.
+    config.processPool = self.sharedProcessPool;
+    config.websiteDataStore = [WKWebsiteDataStore defaultDataStore];
 
     NSString *snifferPath = [NSBundle.mainBundle pathForResource:@"Sniffer" ofType:@"js"];
     NSString *sniffer = snifferPath ? [NSString stringWithContentsOfFile:snifferPath
@@ -639,6 +655,84 @@ static UIColor *VDHexRGBA(unsigned hex, CGFloat a) {
     next.frame = self.view.bounds;
     self.activeTabIndex = index;
     [self relayNavStateForWebView:next];
+}
+
+/**
+ * Mirror the chrome's tab list. The web UI owns tab ids/order/active index and
+ * pushes the whole list via `syncTabs`; this keeps ONE live WKWebView per tab,
+ * so switching back restores that tab's page (and playback) instead of showing
+ * the previous tab's content. Before this the shell only ever had one browsing
+ * WebView — every tab switch either navigated it or left it on the old page.
+ */
+- (void)applySyncTabs:(NSDictionary *)payload {
+    NSArray *list = [payload[@"tabs"] isKindOfClass:NSArray.class] ? payload[@"tabs"] : nil;
+    if (!list.count) return;
+
+    WKWebView *previousActive = [self activeTab];
+    NSMutableArray<WKWebView *> *next = [NSMutableArray arrayWithCapacity:list.count];
+    NSMutableDictionary<NSString *, WKWebView *> *nextById = [NSMutableDictionary dictionaryWithCapacity:list.count];
+    BOOL adoptedInitial = NO;
+
+    for (NSDictionary *item in list) {
+        if (![item isKindOfClass:NSDictionary.class]) continue;
+        id rawId = item[@"id"];
+        NSString *tabId = [rawId isKindOfClass:NSString.class] ? rawId : (rawId ? [rawId description] : @"");
+        if (!tabId.length) continue;
+
+        WKWebView *web = self.tabViewsById[tabId];
+        if (!web && !adoptedInitial && self.tabs.count == 1 && self.tabViewsById.count == 0) {
+            // First sync: adopt the shell's initial empty browsing view instead
+            // of creating (and immediately discarding) a brand-new WebView.
+            web = self.tabs.firstObject;
+            adoptedInitial = YES;
+        }
+        if (!web) {
+            web = [[WKWebView alloc] initWithFrame:self.view.bounds
+                                    configuration:[self browsingConfiguration]];
+            web.navigationDelegate = self;
+            web.customUserAgent = kSafariDesktopUA;
+            web.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+            [self.view insertSubview:web belowSubview:self.chrome];
+            NSString *urlString = [item[@"url"] isKindOfClass:NSString.class] ? item[@"url"] : nil;
+            NSURL *url = urlString.length ? [NSURL URLWithString:urlString] : nil;
+            if (url) [web loadRequest:[NSURLRequest requestWithURL:url]];
+        }
+        if ([next containsObject:web]) continue;   // duplicate id — keep the first
+        [next addObject:web];
+        nextById[tabId] = web;
+    }
+    if (!next.count) return;
+
+    // Destroy browsing views for tabs the chrome closed.
+    for (WKWebView *web in self.tabs) {
+        if ([next containsObject:web]) continue;
+        [web stopLoading];
+        [web.configuration.userContentController removeScriptMessageHandlerForName:kVDHandler];
+        [web removeFromSuperview];
+    }
+
+    self.tabs = next;
+    self.tabViewsById = nextById;
+
+    NSInteger active = [payload[@"activeIndex"] isKindOfClass:NSNumber.class]
+        ? [payload[@"activeIndex"] integerValue]
+        : self.activeTabIndex;
+    active = MAX(0, MIN((NSInteger)next.count - 1, active));
+    WKWebView *current = next[(NSUInteger)active];
+    BOOL switched = (current != previousActive);
+    self.activeTabIndex = active;
+
+    // Exactly one browsing view is attached at a time; the rest keep their
+    // live pages in memory so switching back is instant.
+    for (WKWebView *web in next) {
+        if (web != current) [web removeFromSuperview];
+    }
+    if (switched || !current.superview) {
+        [self resetPaneForWebView:current];
+        current.frame = self.view.bounds;
+        [self.view insertSubview:current belowSubview:self.chrome];
+    }
+    if (switched) [self relayNavStateForWebView:current];
 }
 
 - (void)addTabWithURL:(NSString *)urlString {
@@ -1538,6 +1632,9 @@ static NSString *const kVDPlayerUA =
     } else if ([type isEqualToString:@"closeTab"]) {
         NSNumber *index = [payload[@"index"] isKindOfClass:NSNumber.class] ? payload[@"index"] : nil;
         [self closeTabAtIndex:index ? index.integerValue : self.activeTabIndex];
+    } else if ([type isEqualToString:@"syncTabs"]) {
+        // The chrome's tab list is the source of truth (ids, order, active).
+        [self applySyncTabs:payload];
     } else if ([type isEqualToString:@"switchTab"]) {
         NSNumber *index = [payload[@"index"] isKindOfClass:NSNumber.class] ? payload[@"index"] : nil;
         if (index) [self selectTabAtIndex:index.integerValue];
