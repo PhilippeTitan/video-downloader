@@ -173,6 +173,8 @@ interface AppState {
   vw: number
   vh: number
   detectedVideo: DetectedVideo | null
+  /** Why the last detection/analysis failed — surfaced in the format sheet. */
+  detectError?: string | null
   webviewSrc: string
   webviewUrl: string
   searchFocused: boolean
@@ -788,9 +790,11 @@ export default class App extends React.Component<{}, AppState> {
     // on device (the chrome loads index.html from file://). Ask the native
     // shell instead; it POSTs YouTube's player endpoint and returns
     // streamingData, which the shared extractor turns into formats here.
+    this.setState({ detectError: null })
+
     if (hasNativeShell()) {
       const player = await requestAnalysis(url)
-      if (player) {
+      if (player?.ok && player.streamingData) {
         const extracted = extractFormats(player.streamingData)
         if (extracted.length) {
           const summary = summarizePlayer(player.videoDetails)
@@ -822,10 +826,32 @@ export default class App extends React.Component<{}, AppState> {
           })
           return
         }
-        // Shell answered but yielded no downloadable stream — fall through to
-        // the direct-link heuristic so the sheet explains itself instead of
-        // showing a bare empty list.
+        // Shell answered OK but yielded no downloadable formats — surface why
+        // instead of falling through to a placeholder (which produced a bogus
+        // "Failed - 720p HD MP4" job with no real stream behind it).
+        this.setState({
+          detectedVideo: null,
+          fmt: '',
+          detectError: `YouTube answered but returned no downloadable formats (${player.status || 'unknown status'}). The video may be unavailable, age-restricted, region-blocked, or YouTube changed its response shape.`,
+        })
+        return
       }
+      if (player) {
+        // Shell replied with an error status (e.g. YouTube playability failure).
+        this.setState({
+          detectedVideo: null,
+          fmt: '',
+          detectError: `YouTube analysis failed${player.status ? `: ${player.status}` : ''}.`,
+        })
+        return
+      }
+      // No shell reply within the timeout — the page could not be analyzed.
+      this.setState({
+        detectedVideo: null,
+        fmt: '',
+        detectError: 'The in-app browser could not reach YouTube to analyze this video (timed out or failed).',
+      })
+      return
     } else {
       // Plain browser (Vite dev server) — the middleware route still exists.
       try {
@@ -5557,7 +5583,25 @@ export default class App extends React.Component<{}, AppState> {
                       </button>
                     </div>
 
-                    {s.detectedVideo ? (
+                    {s.detectError ? (
+                      <div
+                        style={{
+                          display: 'flex',
+                          flexDirection: 'column',
+                          alignItems: 'center',
+                          padding: '18px 12px 10px',
+                          gap: 12,
+                          textAlign: 'center',
+                        }}
+                      >
+                        <div style={{ fontSize: 16, fontWeight: 600, color: '#ff8a8a' }}>
+                          Couldn't load video formats
+                        </div>
+                        <div style={{ fontSize: 14, color: '#9aa3b2', maxWidth: 360, lineHeight: 1.4 }}>
+                          {s.detectError}
+                        </div>
+                      </div>
+                    ) : s.detectedVideo ? (
                       <>
                         <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
                           <div

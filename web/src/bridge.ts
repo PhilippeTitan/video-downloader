@@ -246,6 +246,9 @@ export function requestExportAll(): boolean {
  * ------------------------------------------------------------------ */
 
 export interface PlayerAnalysis {
+  ok?: boolean
+  /** YouTube's playability status string (e.g. LOGIN_REQUIRED, ERROR, UNPLAYABLE) — present when YouTube itself rejected the video. */
+  status?: string
   videoDetails?: Record<string, any>
   streamingData?: Record<string, any>
 }
@@ -265,14 +268,17 @@ function installAnalysisListener(): void {
     const resolve = pendingAnalysis.get(payload.id)
     if (!resolve) return
     pendingAnalysis.delete(payload.id)
-    resolve(payload.ok ? (payload as PlayerAnalysis) : null)
+    // Resolve with the full envelope payload (ok + status + data) so callers
+    // can tell "YouTube rejected this video" apart from "no reply came back".
+    resolve(payload as PlayerAnalysis)
   })
 }
 
 /**
  * Ask the shell to fetch `url` and hand back the player response.
- * Resolves null on failure, an unparseable page, or a shell that does not
- * implement `analyze` (never leaves the caller hanging forever).
+ * Resolves null only when the shell never replies (timeout / missing
+ * implementation); otherwise resolves with `{ ok, status, ... }` so callers
+ * can distinguish a YouTube-side rejection from a transport failure.
  */
 export function requestAnalysis(url: string, timeoutMs = 25000): Promise<PlayerAnalysis | null> {
   if (!hasNativeShell()) return Promise.resolve(null)

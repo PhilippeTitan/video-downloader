@@ -45,7 +45,8 @@ static NSString *const kSafariDesktopUA =
 - (void)sendAnalyzeResult:(NSString *)requestId
                        ok:(BOOL)ok
              videoDetails:(NSDictionary *)details
-            streamingData:(NSDictionary *)streaming;
+            streamingData:(NSDictionary *)streaming
+                  status:(NSString *)status;
 // Native nav rail + magnet FAB (Expo-harness parity): left chip column above
 // every WebView layer, auto-hiding on page interaction with a > restore handle;
 // draggable download FAB stuck to the right edge.
@@ -739,7 +740,7 @@ static NSString *const kVDPlayerUA =
     if (!videoId.length) {
         // Not a YouTube watchable URL — the UI falls back to treating the
         // link as a direct media stream.
-        [self sendAnalyzeResult:requestId ok:NO videoDetails:nil streamingData:nil];
+        [self sendAnalyzeResult:requestId ok:NO videoDetails:nil streamingData:nil status:nil];
         return;
     }
 
@@ -760,7 +761,7 @@ static NSString *const kVDPlayerUA =
     NSError *jsonErr = nil;
     NSData *postData = [NSJSONSerialization dataWithJSONObject:body options:0 error:&jsonErr];
     if (!postData || jsonErr) {
-        [self sendAnalyzeResult:requestId ok:NO videoDetails:nil streamingData:nil];
+        [self sendAnalyzeResult:requestId ok:NO videoDetails:nil streamingData:nil status:nil];
         return;
     }
 
@@ -781,17 +782,21 @@ static NSString *const kVDPlayerUA =
         [NSURLSession.sharedSession dataTaskWithRequest:req
                                       completionHandler:^(NSData *data, NSURLResponse *resp, NSError *err) {
         NSDictionary *details = nil, *streaming = nil;
+        NSString *statusStr = nil;
         if (data && !err) {
             NSDictionary *json = [NSJSONSerialization JSONObjectWithData:data options:0 error:NULL];
             if ([json isKindOfClass:NSDictionary.class]) {
                 if ([json[@"videoDetails"] isKindOfClass:NSDictionary.class]) details = json[@"videoDetails"];
                 if ([json[@"streamingData"] isKindOfClass:NSDictionary.class]) streaming = json[@"streamingData"];
+                id ps = [json[@"playabilityStatus"] isKindOfClass:NSDictionary.class] ? json[@"playabilityStatus"][@"status"] : nil;
+                if ([ps isKindOfClassNSString.class]) statusStr = (NSString *)ps;
             }
         }
         [weakSelf sendAnalyzeResult:requestId
                                  ok:(streaming != nil)
                        videoDetails:details
-                      streamingData:streaming];
+                      streamingData:streaming
+                            status:statusStr];
     }];
     [task resume];
 }
@@ -799,11 +804,13 @@ static NSString *const kVDPlayerUA =
 - (void)sendAnalyzeResult:(NSString *)requestId
                        ok:(BOOL)ok
              videoDetails:(NSDictionary *)details
-            streamingData:(NSDictionary *)streaming {
+            streamingData:(NSDictionary *)streaming
+                  status:(NSString *)status {
     if (!requestId.length) return;
-    NSMutableDictionary *payload = [NSMutableDictionary dictionaryWithCapacity:3];
+    NSMutableDictionary *payload = [NSMutableDictionary dictionaryWithCapacity:4];
     payload[@"id"] = requestId;
     payload[@"ok"] = @(ok);
+    if (status) payload[@"status"] = status;
     if (details) payload[@"videoDetails"] = details;
     if (streaming) payload[@"streamingData"] = streaming;
     [self sendToChrome:@{
@@ -1474,7 +1481,7 @@ static NSString *const kVDPlayerUA =
         NSString *reqId = [payload[@"id"] isKindOfClass:NSString.class] ? payload[@"id"] : nil;
         NSString *urlStr = [payload[@"url"] isKindOfClass:NSString.class] ? payload[@"url"] : nil;
         if (reqId && urlStr) [self analyzeURLString:urlStr requestId:reqId];
-        else if (reqId) [self sendAnalyzeResult:reqId ok:NO videoDetails:nil streamingData:nil];
+        else if (reqId) [self sendAnalyzeResult:reqId ok:NO videoDetails:nil streamingData:nil status:nil];
         return;
     }
 
