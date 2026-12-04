@@ -19,9 +19,6 @@ static NSString *const kSafariDesktopUA =
 // for the tab list and pushes it via `syncTabs`; this map keeps each tab's
 // live page (and its playback) alive across switches.
 @property (nonatomic, strong) NSMutableDictionary<NSString *, WKWebView *> *tabViewsById;
-// One process pool for every browsing view: tabs share the web content
-// process (less memory, instant warm cache) instead of spawning one each.
-@property (nonatomic, strong) WKProcessPool *sharedProcessPool;
 @property (nonatomic, assign) NSInteger activeTabIndex;
 @property (nonatomic, strong) ChromeWebView *chrome;
 @property (nonatomic, strong) NSURLSession *downloadSession;
@@ -104,7 +101,6 @@ static NSString *const kSafariDesktopUA =
     self.view.backgroundColor = UIColor.blackColor;
     self.tabs = [NSMutableArray array];
     self.tabViewsById = [NSMutableDictionary dictionary];
-    self.sharedProcessPool = [WKProcessPool new];
     self.activeTabIndex = 0;
     self.taskJobMap = [NSMutableDictionary dictionary];
     self.jobTaskMap = [NSMutableDictionary dictionary];
@@ -160,10 +156,10 @@ static NSString *const kSafariDesktopUA =
     WKWebViewConfiguration *config = [WKWebViewConfiguration new];
     config.allowsInlineMediaPlayback = YES;
     config.mediaTypesRequiringUserActionForPlayback = WKAudiovisualMediaTypeNone;
-    // Every tab shares ONE web content process and the default data store, so
-    // cookies / cache / logins are common to all tabs (a tab switch never
-    // starts cold) and memory stays bounded instead of one process per tab.
-    config.processPool = self.sharedProcessPool;
+    // Every tab shares the default data store, so cookies / cache / logins are
+    // common to all tabs (a tab switch never starts cold). NOTE: WKProcessPool
+    // is deprecated since iOS 15 and the build runs -Werror, so the process
+    // pool is left to WebKit (it already reuses one content process).
     config.websiteDataStore = [WKWebsiteDataStore defaultDataStore];
 
     NSString *snifferPath = [NSBundle.mainBundle pathForResource:@"Sniffer" ofType:@"js"];
