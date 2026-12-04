@@ -1,8 +1,9 @@
 import React from 'react'
-import { hasNativeShell, requestGoBack, requestGoForward, requestBrowserPane, requestReload, onNavState, requestNavigation, requestSyncTabs, debugLog, sendNativeAction } from './bridge'
+import { hasNativeShell, requestGoBack, requestGoForward, requestBrowserPane, requestReload, onNavState, requestNavigation, requestSyncTabs, debugLog, sendNativeAction, requestAnalysis } from './bridge'
 import type { BrowserPaneRect } from './bridge'
 import { LocalEngine } from './api'
 import type { ApiClient } from './api'
+import { extractFormats, formatMeta, summarizePlayer } from './extract'
 
 interface FavItem {
   label: string
@@ -65,6 +66,13 @@ interface FormatOption {
   id: string
   label: string
   meta: string
+  /** Resolved direct stream URL (YouTube itags expire, so this is only good
+   *  for the session it was analyzed in — startDownload re-resolves). */
+  url?: string
+  ext?: string
+  kind?: string
+  /** True when the file carries an audio track (adaptive streams are silent). */
+  hasAudio?: boolean
 }
 
 interface DetectedVideo {
@@ -230,6 +238,24 @@ function resolveWebTarget(text: string): { src: string; url: string; domain: str
     }
   }
 
+  // YouTube in ANY form — youtube.com, www./m. subdomains, youtu.be, with or
+  // without a path — goes straight to YouTube. Never to /api/webview-search:
+  // that is a Vite dev-server route and the shipped app has NO server (the UI
+  // loads index.html from file://), so it 404s and the search silently lands
+  // on Google instead. The bare-domain regex below also rejects subdomains
+  // like www.youtube.com, which used to fall through to a Google search too.
+  if (/^(?:https?:\/\/)?(?:(?:www|m)\.)?(?:youtube\.com|youtu\.be)(?:[/:?#]|$)/i.test(txt)) {
+    const vid = txt.match(/(?:v=|embed\/|youtu\.be\/)([a-zA-Z0-9_-]{11})/)?.[1]
+    if (vid) {
+      return {
+        src: `https://www.youtube-nocookie.com/embed/${vid}?autoplay=1&enablejsapi=1&playsinline=1`,
+        url: `https://www.youtube.com/watch?v=${vid}`,
+        domain: 'youtube.com',
+      }
+    }
+    return { src: 'https://www.youtube.com/', url: 'https://www.youtube.com/', domain: 'youtube.com' }
+  }
+
   if (/\.(mp4|mov|webm|m4v|m3u8)(\?|$)/i.test(txt)) {
     let d = 'media'
     try {
@@ -239,17 +265,6 @@ function resolveWebTarget(text: string): { src: string; url: string; domain: str
   }
 
   if (/^https?:\/\//i.test(txt)) {
-    if (txt.includes('youtube.com') || txt.includes('youtu.be')) {
-      const vid = txt.match(/(?:v=|embed\/|youtu\.be\/)([a-zA-Z0-9_-]{11})/)?.[1]
-      if (vid) {
-        return {
-          src: `https://www.youtube-nocookie.com/embed/${vid}?autoplay=1&enablejsapi=1&playsinline=1`,
-          url: `https://www.youtube.com/watch?v=${vid}`,
-          domain: 'youtube.com',
-        }
-      }
-      return { src: `/api/webview-search?q=trending`, url: txt, domain: 'youtube.com' }
-    }
     let d = ''
     try {
       d = new URL(txt).hostname.replace(/^www\./, '')
@@ -258,9 +273,6 @@ function resolveWebTarget(text: string): { src: string; url: string; domain: str
   }
 
   if (/^[a-zA-Z0-9-]+\.[a-zA-Z]{2,}(\/.*)?$/i.test(txt)) {
-    if (txt.includes('youtube.com') || txt.includes('youtu.be')) {
-      return { src: `/api/webview-search?q=trending`, url: `https://${txt}`, domain: 'youtube.com' }
-    }
     const full = `https://${txt}`
     let d = txt.split('/')[0].replace(/^www\./, '')
     return { src: full, url: full, domain: d }
@@ -772,33 +784,82 @@ export default class App extends React.Component<{}, AppState> {
   }
 
   handleVideoDetected = async (url: string, title?: string, thumbnail?: string) => {
-    try {
-      const res = await fetch(`/api/analyze?url=${encodeURIComponent(url)}`)
-      if (res.ok) {
-        const info = await res.json()
-        const formats: FormatOption[] = (info.formats || []).map((f: any) => ({
-          id: f.id,
-          label: f.label,
-          meta: f.kind === 'audio' ? 'Audio · M4A' : `${f.ext.toUpperCase()} · ${f.height || 720}p`,
-        }))
-        this.setState({
-          detectedVideo: {
-            url,
-            title: info.title || title || 'Detected Video',
-            thumbnail: info.thumbnail || thumbnail,
-            durationSec: info.durationSec,
-            formats,
-          },
-          fmt: formats[0]?.id || '',
-        })
-        return
+    // The shipped .ipa has NO HTTP server, so `/api/analyze` can never resolve
+    // on device (the chrome loads index.html from file://). Ask the native
+    // shell instead; it POSTs YouTube's player endpoint and returns
+    // streamingData, which the shared extractor turns into formats here.
+    if (hasNativeShell()) {
+      const player = await requestAnalysis(url)
+      if (player) {
+        const extracted = extractFormats(player.streamingData)
+        if (extracted.length) {
+          const summary = summarizePlayer(player.videoDetails)
+          const formats: FormatOption[] = extracted.map((f) => ({
+            id: f.id,
+            label: f.label,
+            meta: formatMeta(f),
+            url: f.url,
+            ext: f.ext,
+            kind: f.kind,
+            hasAudio: f.hasAudio,
+          }))
+          this.setState({
+            detectedVideo: {
+              url,
+              title: summary.title || title || 'Detected Video',
+              thumbnail: summary.thumbnail || thumbnail,
+              durationSec: summary.durationSec,
+              formats,
+            },
+            // Default to a file that actually plays end-to-end: adaptive
+            // video-only streams are silent, so prefer a muxed row when one is
+            // available (YouTube muxes audio+video only up to ~360p).
+            fmt:
+              formats.find((f) => f.kind === 'video' && f.hasAudio && f.url)?.id ||
+              formats.find((f) => f.kind === 'video' && f.url)?.id ||
+              formats[0]?.id ||
+              '',
+          })
+          return
+        }
+        // Shell answered but yielded no downloadable stream — fall through to
+        // the direct-link heuristic so the sheet explains itself instead of
+        // showing a bare empty list.
       }
-    } catch {}
+    } else {
+      // Plain browser (Vite dev server) — the middleware route still exists.
+      try {
+        const res = await fetch(`/api/analyze?url=${encodeURIComponent(url)}`)
+        if (res.ok) {
+          const info = await res.json()
+          const formats: FormatOption[] = (info.formats || []).map((f: any) => ({
+            id: f.id,
+            label: f.label,
+            meta: f.kind === 'audio' ? 'Audio · M4A' : `${f.ext.toUpperCase()} · ${f.height || 720}p`,
+            url: f.url,
+            ext: f.ext,
+            kind: f.kind,
+            hasAudio: f.kind !== 'audio',
+          }))
+          this.setState({
+            detectedVideo: {
+              url,
+              title: info.title || title || 'Detected Video',
+              thumbnail: info.thumbnail || thumbnail,
+              durationSec: info.durationSec,
+              formats,
+            },
+            fmt: formats[0]?.id || '',
+          })
+          return
+        }
+      } catch {}
+    }
 
     // Fallback if offline or direct link
     const isDirect = /\.(mp4|mov|webm|m4v|m3u8)(\?|$)/i.test(url)
     const directFormats: FormatOption[] = isDirect
-      ? [{ id: 'orig', label: 'Original Stream', meta: 'Direct Stream' }]
+      ? [{ id: 'orig', label: 'Original Stream', meta: 'Direct Stream', url }]
       : []
 
     this.setState({
@@ -1465,20 +1526,39 @@ export default class App extends React.Component<{}, AppState> {
     }
 
     const title = video?.title || 'Downloaded Video'
-    const isAudio = f.id.startsWith('a') || f.id.startsWith('14')
+    const isAudio = f.kind === 'audio' || f.id.startsWith('a') || f.id.startsWith('14')
 
-    // Resolve the actual stream URL — YouTube URLs expire, so fetch fresh at download time
-    let streamUrl = video?.url || ''
-    let streamExt = ''
-    if (streamUrl && (streamUrl.includes('youtube.com') || streamUrl.includes('youtu.be'))) {
-      try {
-        const res = await fetch(`/api/stream-url?url=${encodeURIComponent(streamUrl)}&format=${encodeURIComponent(f.id)}`)
-        if (res.ok) {
-          const data = await res.json()
-          if (data?.url) streamUrl = data.url
-          if (data?.ext) streamExt = data.ext
-        }
-      } catch {}
+    // The analysis round-trip already resolved each format's direct stream
+    // URL, so use it. `/api/stream-url` cannot work on device (no HTTP server
+    // in the .ipa) and `video.url` is only the watch page — handing that to
+    // the shell downloads HTML, not media.
+    let streamUrl = f.url || ''
+    let streamExt = f.ext || ''
+    if (!streamUrl && video?.url && (video.url.includes('youtube.com') || video.url.includes('youtu.be'))) {
+      // Last resort: re-resolve through the shell (URLs expire after ~6h).
+      const player = await requestAnalysis(video.url)
+      const match = extractFormats(player?.streamingData).find((x) => x.id === f.id)
+      if (match?.url) {
+        streamUrl = match.url
+        streamExt = match.ext
+      }
+    }
+
+    if (!streamUrl) {
+      // Never hand an empty URL to the shell: NSURL URLWithString:@"" is nil,
+      // the job silently never starts, and the user sees a stuck spinner with
+      // no explanation. Surface it as a failed job instead.
+      const failed: JobItem = {
+        id: `fail-${Date.now()}`,
+        title,
+        fmtLabel: f.label,
+        pct: 0,
+        status: 'failed',
+        src: video?.url || '',
+        audio: isAudio,
+      }
+      this.setState({ sheet: false, jobs: [failed, ...s.jobs] })
+      return
     }
 
     // Create the download job via the engine — this sends startDownload to

@@ -1,5 +1,6 @@
 import type { IncomingMessage, ServerResponse } from 'http'
 import { URL } from 'url'
+import { extractFormats } from '../src/extract.js'
 
 export interface SearchResult {
   id: string
@@ -132,76 +133,6 @@ async function fetchYouTubePlayerData(pageUrl: string): Promise<any | null> {
     console.warn('[server] fetchYouTubePlayerData error:', err)
   }
   return null
-}
-
-/** Extract itag-keyed formats from streamingData (both muxed and adaptive). */
-function extractFormats(streamingData: any): { id: string; label: string; ext: string; kind: string; height?: number; fps?: number; vcodec?: string; acodec?: string; bitrateKbps?: number; filesizeBytes?: number; url?: string }[] {
-  const formats: any[] = []
-  const seen = new Set<number>()
-
-  // Progressive (muxed audio+video) — simplest to download
-  for (const f of streamingData?.formats || []) {
-    if (!f.url || !f.itag) continue
-    if (seen.has(f.itag)) continue
-    seen.add(f.itag)
-    formats.push({
-      id: String(f.itag),
-      label: `${f.height || '?'}p`,
-      ext: f.mimeType?.includes('webm') ? 'webm' : 'mp4',
-      kind: 'video',
-      height: f.height,
-      fps: f.fps,
-      vcodec: f.qualityLabel,
-      filesizeBytes: f.contentLength ? parseInt(f.contentLength) : undefined,
-      url: f.url,
-    })
-  }
-
-  // Adaptive video-only (no audio) — note: needs separate audio for playback
-  for (const f of streamingData?.adaptiveFormats || []) {
-    if (!f.url || !f.itag) continue
-    if (seen.has(f.itag)) continue
-    if (!f.mimeType?.startsWith('video/')) continue // skip audio-only adaptive
-    seen.add(f.itag)
-    formats.push({
-      id: String(f.itag),
-      label: `${f.height || '?'}p (adaptive)`,
-      ext: f.mimeType?.includes('webm') ? 'webm' : 'mp4',
-      kind: 'video',
-      height: f.height,
-      fps: f.fps,
-      vcodec: f.qualityLabel,
-      filesizeBytes: f.contentLength ? parseInt(f.contentLength) : undefined,
-      url: f.url,
-    })
-  }
-
-  // Audio-only adaptive
-  for (const f of streamingData?.adaptiveFormats || []) {
-    if (!f.url || !f.itag) continue
-    if (seen.has(f.itag)) continue
-    if (!f.mimeType?.startsWith('audio/')) continue
-    seen.add(f.itag)
-    formats.push({
-      id: String(f.itag),
-      label: `Audio ${Math.round((f.averageBitrate || f.bitrate || 128000) / 1000)}kbps`,
-      ext: f.mimeType?.includes('webm') ? 'webm' : 'm4a',
-      kind: 'audio',
-      bitrateKbps: Math.round((f.averageBitrate || f.bitrate || 128000) / 1000),
-      acodec: f.mimeType,
-      filesizeBytes: f.contentLength ? parseInt(f.contentLength) : undefined,
-      url: f.url,
-    })
-  }
-
-  // Sort: video by height desc, then audio by bitrate desc
-  formats.sort((a, b) => {
-    if (a.kind !== b.kind) return a.kind === 'video' ? -1 : 1
-    if (a.kind === 'video') return (b.height || 0) - (a.height || 0)
-    return (b.bitrateKbps || 0) - (a.bitrateKbps || 0)
-  })
-
-  return formats
 }
 
 export async function analyzeVideoUrl(url: string) {

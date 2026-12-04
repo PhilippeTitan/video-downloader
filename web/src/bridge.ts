@@ -36,11 +36,25 @@ function isNativeEnvelope(data: unknown): data is NativeEnvelope {
   return envelope.source === 'vd-native' && typeof envelope.type === 'string'
 }
 
+/** The shell renders the envelope with NSString string-formatting, which
+ *  produces a JSON string passed to postMessage — normalize so both shapes
+ *  (string and object) resolve before the envelope check. */
+function unwrapNativeData(data: unknown): unknown {
+  if (typeof data === 'string') {
+    try {
+      const parsed: unknown = JSON.parse(data)
+      if (parsed && typeof parsed === 'object') return parsed
+    } catch { /* not JSON — fall through */ }
+  }
+  return data
+}
+
 /** Subscribe to detection messages from the native shell. Returns unsubscribe. */
 export function onDetection(handler: (event: DetectionEvent) => void): () => void {
   const listener = (event: MessageEvent<unknown>) => {
-    if (isNativeEnvelope(event.data) && event.data.type === 'detect') {
-      const payload = event.data.payload as DetectionEvent | undefined
+    const data = unwrapNativeData(event.data)
+    if (isNativeEnvelope(data) && data.type === 'detect') {
+      const payload = data.payload as DetectionEvent | undefined
       if (payload?.url) handler(payload)
     }
   }
@@ -61,8 +75,9 @@ export interface NavStateEvent {
  *  + live URL/title per tab). Returns unsubscribe. */
 export function onNavState(handler: (event: NavStateEvent) => void): () => void {
   const listener = (event: MessageEvent<unknown>) => {
-    if (isNativeEnvelope(event.data) && event.data.type === 'navState') {
-      const payload = event.data.payload as NavStateEvent | undefined
+    const data = unwrapNativeData(event.data)
+    if (isNativeEnvelope(data) && data.type === 'navState') {
+      const payload = data.payload as NavStateEvent | undefined
       if (payload && typeof payload.tabIndex === 'number') handler(payload)
     }
   }
@@ -172,8 +187,9 @@ export interface PageLoadEvent {
 /** Subscribe to browsing-WebView page-load events. Returns unsubscribe. */
 export function onPageLoad(handler: (event: PageLoadEvent) => void): () => void {
   const listener = (event: MessageEvent<unknown>) => {
-    if (isNativeEnvelope(event.data) && event.data.type === 'pageLoad') {
-      const payload = event.data.payload as PageLoadEvent | undefined
+    const data = unwrapNativeData(event.data)
+    if (isNativeEnvelope(data) && data.type === 'pageLoad') {
+      const payload = data.payload as PageLoadEvent | undefined
       if (payload && typeof payload.tabIndex === 'number') handler(payload)
     }
   }
@@ -216,4 +232,61 @@ export function requestClearBrowsingData(): boolean {
 /** Trigger export of all completed files via system share sheet (Q070). */
 export function requestExportAll(): boolean {
   return sendNativeAction('exportAll')
+}
+
+/* ------------------------------------------------------------------ *
+ * On-device analysis
+ *
+ * The shipped .ipa has NO HTTP server, so `/api/analyze` and
+ * `/api/stream-url` never resolve on device (the chrome loads index.html
+ * from file://). The shell fetches the page instead and returns
+ * ytInitialPlayerResponse here, where the TypeScript extractor turns it
+ * into a format list. In a plain browser (no shell) callers fall back to
+ * the Vite dev-server routes.
+ * ------------------------------------------------------------------ */
+
+export interface PlayerAnalysis {
+  videoDetails?: Record<string, any>
+  streamingData?: Record<string, any>
+}
+
+let analysisSeq = 0
+const pendingAnalysis = new Map<string, (result: PlayerAnalysis | null) => void>()
+let analysisListenerInstalled = false
+
+function installAnalysisListener(): void {
+  if (analysisListenerInstalled || typeof window === 'undefined') return
+  analysisListenerInstalled = true
+  window.addEventListener('message', (event: MessageEvent<unknown>) => {
+    const data = unwrapNativeData(event.data)
+    if (!isNativeEnvelope(data) || data.type !== 'analyze-result') return
+    const payload = data.payload as Partial<PlayerAnalysis> & { id?: string; ok?: boolean }
+    if (!payload?.id) return
+    const resolve = pendingAnalysis.get(payload.id)
+    if (!resolve) return
+    pendingAnalysis.delete(payload.id)
+    resolve(payload.ok ? (payload as PlayerAnalysis) : null)
+  })
+}
+
+/**
+ * Ask the shell to fetch `url` and hand back the player response.
+ * Resolves null on failure, an unparseable page, or a shell that does not
+ * implement `analyze` (never leaves the caller hanging forever).
+ */
+export function requestAnalysis(url: string, timeoutMs = 25000): Promise<PlayerAnalysis | null> {
+  if (!hasNativeShell()) return Promise.resolve(null)
+  installAnalysisListener()
+  const id = `an${++analysisSeq}`
+  return new Promise((resolve) => {
+    const timer = setTimeout(() => {
+      pendingAnalysis.delete(id)
+      resolve(null)
+    }, timeoutMs)
+    pendingAnalysis.set(id, (result) => {
+      clearTimeout(timer)
+      resolve(result)
+    })
+    sendNativeAction('analyze', { id, url })
+  })
 }

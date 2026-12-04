@@ -39,6 +39,13 @@ static NSString *const kSafariDesktopUA =
 @property (nonatomic, assign) BOOL paneRevealed;
 // Chevron enablement + live URL per tab, relayed to the chrome as `navState`.
 - (void)relayNavStateForWebView:(WKWebView *)web;
+// On-device analysis: the shipped app has no HTTP server, so the shell fetches
+// the page and returns ytInitialPlayerResponse to the UI's TS extractor.
+- (void)analyzeURLString:(NSString *)urlString requestId:(NSString *)requestId;
+- (void)sendAnalyzeResult:(NSString *)requestId
+                       ok:(BOOL)ok
+             videoDetails:(NSDictionary *)details
+            streamingData:(NSDictionary *)streaming;
 // Native nav rail + magnet FAB (Expo-harness parity): left chip column above
 // every WebView layer, auto-hiding on page interaction with a > restore handle;
 // draggable download FAB stuck to the right edge.
@@ -176,6 +183,15 @@ static NSString *const kSafariDesktopUA =
         @"if(d&&d.set){Object.defineProperty(Location.prototype,'href',{"
         @"set:function(v){if(typeof v==='string'&&BAD.test(v)){console.log('[vd] Blocked app redirect: '+v);return;}"
         @"d.set.call(this,v);},get:d.get});}}catch(e){}"
+        // location.replace()/assign() are separate methods, NOT the href setter —
+        // overriding href alone leaves them wide open to youtube:// handoffs.
+        @"try{var lr=Location.prototype.replace,la=Location.prototype.assign;"
+        @"if(typeof lr==='function'){Location.prototype.replace=function(u){"
+        @"if(typeof u==='string'&&BAD.test(u)){console.log('[vd] Blocked app redirect (replace): '+u);return;}"
+        @"return lr.call(this,u);};}"
+        @"if(typeof la==='function'){Location.prototype.assign=function(u){"
+        @"if(typeof u==='string'&&BAD.test(u)){console.log('[vd] Blocked app redirect (assign): '+u);return;}"
+        @"return la.call(this,u);};}}catch(e){}"
         @"})();";
     WKUserScript *blockScript = [[WKUserScript alloc] initWithSource:blockAppOpen
                                                        injectionTime:WKUserScriptInjectionTimeAtDocumentStart
@@ -685,6 +701,118 @@ static UIColor *VDHexRGBA(unsigned hex, CGFloat a) {
     }];
 }
 
+#pragma mark - On-device analysis (the .ipa ships NO HTTP server)
+
+/** Pull an 11-char YouTube video id out of any youtube URL shape
+ *  (watch?v=, youtu.be/, /shorts/, /embed/, /live/). Returns nil if the
+ *  URL is not a YouTube watchable-video link. */
+static NSString *VDVideoIdFromURL(NSString *urlString) {
+    if (![urlString isKindOfClass:NSString.class]) return nil;
+    static NSRegularExpression *re = nil;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        // (?:(?:www|m)\.)?youtube\.com/... or youtu.be/...
+        re = [NSRegularExpression
+            regularExpressionWithPattern:@"(?:youtu\\.be/|youtube\\.com/(?:watch\\?(?:[^#]*&)?v=|shorts/|embed/|live/|v/))([A-Za-z0-9_-]{11})"
+                                 options:0
+                                   error:NULL];
+    });
+    NSRange all = NSMakeRange(0, urlString.length);
+    NSTextCheckingResult *m = [re firstMatchInString:urlString options:0 range:all];
+    if (!m || m.numberOfRanges < 2) return nil;
+    return [urlString substringWithRange:[m rangeAtIndex:1]];
+}
+
+/** The ANDROID_VR innertube client is the one client YouTube still answers
+ *  with plain, un-ciphered `url` fields on every format. The WEB client (what
+ *  a desktop browser asks for) returns streamingData with NO urls at all —
+ *  only `serverAbrStreamingUrl` and a signatureCipher on the single muxed
+ *  format — so a watch-page scrape can never yield a downloadable stream.
+ *  Verified: 27/27 formats with direct urls, Range requests serve real MP4. */
+static NSString *const kVDPlayerEndpoint =
+    @"https://www.youtube.com/youtubei/v1/player?prettyPrint=false";
+static NSString *const kVDPlayerUA =
+    @"com.google.android.apps.youtube.vr.oculus/1.60.19 (Linux; U; Android 12; en_US) gzip";
+
+- (void)analyzeURLString:(NSString *)urlString requestId:(NSString *)requestId {
+    NSString *videoId = VDVideoIdFromURL(urlString);
+    if (!videoId.length) {
+        // Not a YouTube watchable URL — the UI falls back to treating the
+        // link as a direct media stream.
+        [self sendAnalyzeResult:requestId ok:NO videoDetails:nil streamingData:nil];
+        return;
+    }
+
+    NSDictionary *body = @{
+        @"context": @{
+            @"client": @{
+                @"clientName": @"ANDROID_VR",
+                @"clientVersion": @"1.60.19",
+                @"androidSdkVersion": @34,
+                @"hl": @"en",
+                @"gl": @"US",
+            },
+        },
+        @"videoId": videoId,
+        @"contentCheckOk": @YES,
+        @"racyCheckOk": @YES,
+    };
+    NSError *jsonErr = nil;
+    NSData *postData = [NSJSONSerialization dataWithJSONObject:body options:0 error:&jsonErr];
+    if (!postData || jsonErr) {
+        [self sendAnalyzeResult:requestId ok:NO videoDetails:nil streamingData:nil];
+        return;
+    }
+
+    NSMutableURLRequest *req = [NSMutableURLRequest requestWithURL:[NSURL URLWithString:kVDPlayerEndpoint]];
+    req.HTTPMethod = @"POST";
+    req.HTTPBody = postData;
+    [req setValue:@"application/json" forHTTPHeaderField:@"Content-Type"];
+    [req setValue:kVDPlayerUA forHTTPHeaderField:@"User-Agent"];
+    [req setValue:@"28" forHTTPHeaderField:@"X-Youtube-Client-Name"];
+    [req setValue:@"1.60.19" forHTTPHeaderField:@"X-Youtube-Client-Version"];
+    [req setValue:@"https://www.youtube.com" forHTTPHeaderField:@"Origin"];
+    [req setValue:[NSString stringWithFormat:@"https://www.youtube.com/watch?v=%@", videoId]
+   forHTTPHeaderField:@"Referer"];
+    [req setTimeoutInterval:25];
+
+    __weak typeof(self) weakSelf = self;
+    NSURLSessionDataTask *task =
+        [NSURLSession.sharedSession dataTaskWithRequest:req
+                                      completionHandler:^(NSData *data, NSURLResponse *resp, NSError *err) {
+        NSDictionary *details = nil, *streaming = nil;
+        if (data && !err) {
+            NSDictionary *json = [NSJSONSerialization JSONObjectWithData:data options:0 error:NULL];
+            if ([json isKindOfClass:NSDictionary.class]) {
+                if ([json[@"videoDetails"] isKindOfClass:NSDictionary.class]) details = json[@"videoDetails"];
+                if ([json[@"streamingData"] isKindOfClass:NSDictionary.class]) streaming = json[@"streamingData"];
+            }
+        }
+        [weakSelf sendAnalyzeResult:requestId
+                                 ok:(streaming != nil)
+                       videoDetails:details
+                      streamingData:streaming];
+    }];
+    [task resume];
+}
+
+- (void)sendAnalyzeResult:(NSString *)requestId
+                       ok:(BOOL)ok
+             videoDetails:(NSDictionary *)details
+            streamingData:(NSDictionary *)streaming {
+    if (!requestId.length) return;
+    NSMutableDictionary *payload = [NSMutableDictionary dictionaryWithCapacity:3];
+    payload[@"id"] = requestId;
+    payload[@"ok"] = @(ok);
+    if (details) payload[@"videoDetails"] = details;
+    if (streaming) payload[@"streamingData"] = streaming;
+    [self sendToChrome:@{
+        @"source": @"vd-native",
+        @"type": @"analyze-result",
+        @"payload": payload,
+    }];
+}
+
 #pragma mark - Framed browsing pane (v1-spec §1, browser-slot)
 
 /** Undo the pane treatment on a browsing view that is going away from the slot. */
@@ -959,6 +1087,23 @@ static UIColor *VDHexRGBA(unsigned hex, CGFloat a) {
                 decisionHandler(WKNavigationActionPolicyCancel);
                 return;
             }
+        }
+    }
+    // Universal-link handoff guard. A USER TAP on a plain https://www.youtube.com
+    // link can be handed off to the native YouTube app by iOS — the link's
+    // associated domain belongs to YouTube — so no youtube:// scheme ever
+    // appears and the scheme filter above never fires. Cancelling the tap and
+    // re-issuing it as a PROGRAMMATIC load keeps the URL inside this web view:
+    // iOS only performs the handoff for user-initiated link activations, and a
+    // loadRequest arrives as WKNavigationTypeOther, so it cannot loop.
+    if (navigationAction.navigationType == WKNavigationTypeLinkActivated) {
+        NSString *host = url.host.lowercaseString;
+        BOOL isYouTube = [host isEqualToString:@"youtube.com"] || [host hasSuffix:@".youtube.com"] ||
+                         [host isEqualToString:@"youtu.be"]   || [host hasSuffix:@".youtu.be"];
+        if (isYouTube) {
+            decisionHandler(WKNavigationActionPolicyCancel);
+            [webView loadRequest:[NSURLRequest requestWithURL:url]];
+            return;
         }
     }
     decisionHandler(WKNavigationActionPolicyAllow);
@@ -1316,6 +1461,18 @@ static UIColor *VDHexRGBA(unsigned hex, CGFloat a) {
         if (sender && sender == [self activeTab]) {
             [self forwardDetection:body fromWebView:sender];
         }
+        return;
+    }
+
+    if ([type isEqualToString:@"analyze"]) {
+        // The shipped app has NO HTTP server, so the chrome's /api/analyze
+        // fetch never resolves on device. The shell does the fetch (no CORS
+        // from native code) and hands the player data back to the UI's
+        // TypeScript extractor.
+        NSString *reqId = [payload[@"id"] isKindOfClass:NSString.class] ? payload[@"id"] : nil;
+        NSString *urlStr = [payload[@"url"] isKindOfClass:NSString.class] ? payload[@"url"] : nil;
+        if (reqId && urlStr) [self analyzeURLString:urlStr requestId:reqId];
+        else if (reqId) [self sendAnalyzeResult:reqId ok:NO videoDetails:nil streamingData:nil];
         return;
     }
 

@@ -27,17 +27,23 @@
 
   function collect() {
     var title = document.title;
+    var locationHref = (window.location && window.location.href) ? window.location.href : '';
     var videos = document.querySelectorAll('video');
     for (var i = 0; i < videos.length; i++) {
       var video = videos[i];
       var src = video.currentSrc || video.src;
+      // YouTube serves media through blob: URLs (MSE + MediaSource), which are
+      // not fetchable/analyzable as real streams. Fall back to the page URL so
+      // the downloader gets a real, analyzable target (e.g. youtube.com/watch?v=…).
+      if (src && src.indexOf('blob:') === 0) src = locationHref;
       if (src) report(src, kindFor(src), title);
       var sources = video.querySelectorAll('source');
       for (var j = 0; j < sources.length; j++) {
         var s = sources[j];
         if (s.src) {
           var t = (s.type || '').toLowerCase();
-          report(s.src, t.indexOf('mpegurl') !== -1 ? 'hls' : kindFor(s.src), title);
+          var ssrc = s.src.indexOf('blob:') === 0 ? locationHref : s.src;
+          report(ssrc, t.indexOf('mpegurl') !== -1 ? 'hls' : kindFor(ssrc), title);
         }
       }
     }
