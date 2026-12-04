@@ -643,12 +643,20 @@ static UIColor *VDHexRGBA(unsigned hex, CGFloat a) {
     if (index < 0 || index >= (NSInteger)self.tabs.count || index == self.activeTabIndex) return;
     WKWebView *previous = self.tabs[self.activeTabIndex];
     WKWebView *next = self.tabs[index];
-    [previous removeFromSuperview];
+    // Alpha, never removal: detaching a WKWebView destroys its render surface
+    // and forces a full repaint when it comes back.
+    [self resetPaneForWebView:previous];
+    if (!previous.superview) [self.view insertSubview:previous belowSubview:self.chrome];
+    previous.frame = self.view.bounds;
+    previous.alpha = 0.0;
+    previous.userInteractionEnabled = NO;
     // Tab switches always resume the fullscreen-behind-chrome layout; the UI
     // re-sends browserPane for the pane window if it still wants one.
     [self resetPaneForWebView:next];
     [self.view insertSubview:next belowSubview:self.chrome];
     next.frame = self.view.bounds;
+    next.alpha = 1.0;
+    next.userInteractionEnabled = YES;
     self.activeTabIndex = index;
     [self relayNavStateForWebView:next];
 }
@@ -718,15 +726,38 @@ static UIColor *VDHexRGBA(unsigned hex, CGFloat a) {
     BOOL switched = (current != previousActive);
     self.activeTabIndex = active;
 
-    // Exactly one browsing view is attached at a time; the rest keep their
-    // live pages in memory so switching back is instant.
+    // EVERY tab view stays in the hierarchy. Removing a WKWebView from its
+    // superview tears down its render surface, so the next insert has to
+    // repaint the whole page — that was the blank "loading" flash on every
+    // tab switch. Visibility is alpha only: inactive tabs keep their live
+    // pages (and playback) mounted and come back instantly, like Safari.
+    if (switched && previousActive && previousActive != current
+        && [next containsObject:previousActive]) {
+        // The tab we are leaving may be parked in the clipped pane slot.
+        [self resetPaneForWebView:previousActive];
+        if (!previousActive.superview) {
+            [self.view insertSubview:previousActive belowSubview:self.chrome];
+        }
+        previousActive.frame = self.view.bounds;
+        previousActive.alpha = 0.0;
+        previousActive.userInteractionEnabled = NO;
+    }
     for (WKWebView *web in next) {
-        if (web != current) [web removeFromSuperview];
+        if (!web.superview) {
+            web.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+            [self.view insertSubview:web belowSubview:self.chrome];
+            web.frame = self.view.bounds;
+        }
+        BOOL on = (web == current);
+        web.alpha = on ? 1.0 : 0.0;
+        web.userInteractionEnabled = on;
     }
     if (switched || !current.superview) {
         [self resetPaneForWebView:current];
         current.frame = self.view.bounds;
         [self.view insertSubview:current belowSubview:self.chrome];
+        current.alpha = 1.0;
+        current.userInteractionEnabled = YES;
     }
     if (switched) [self relayNavStateForWebView:current];
 }
@@ -996,6 +1027,13 @@ static NSString *const kVDPlayerUA =
         [self resetPaneForWebView:web];
         if (web.superview) [self.view insertSubview:web belowSubview:self.chrome];
         web.frame = self.view.bounds;
+        // Home screen: nothing of this page is on screen, so stop it painting.
+        // Leaving it at alpha 1 kept a full-screen (often video-playing) page
+        // compositing underneath the animated chrome — the lag when going
+        // home with YouTube in the background. alpha, not `hidden`: the page
+        // stays alive, keeps its playback, and comes back without a reload.
+        web.alpha = 0.0;
+        web.userInteractionEnabled = NO;
         [self showRail];   // pane gone (home) — the rail returns
         return;
     }
@@ -1033,6 +1071,11 @@ static NSString *const kVDPlayerUA =
         web.transform = CGAffineTransformIdentity;
         web.userInteractionEnabled = YES;
     }
+    // Re-showing a page that went home parked it at alpha 0 (see the
+    // non-frameable branch); the container's fade is the only visibility
+    // animation, so the webview itself is always fully opaque here.
+    web.alpha = 1.0;
+    web.userInteractionEnabled = YES;
     web.frame = CGRectMake(fx - x.doubleValue, fy - y.doubleValue, fw, fh);
     [self.view bringSubviewToFront:self.paneContainer]; // over the chrome, clipped to the rect
     [self setPaneVisible:visible onView:self.paneContainer animated:YES];

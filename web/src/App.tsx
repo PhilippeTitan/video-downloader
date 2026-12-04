@@ -320,6 +320,8 @@ export default class App extends React.Component<{}, AppState> {
   browserSlotRef = React.createRef<HTMLDivElement>()
   favStripRef = React.createRef<HTMLDivElement>()
   recStripRef = React.createRef<HTMLDivElement>()
+  favInnerRef = React.createRef<HTMLDivElement>()
+  recInnerRef = React.createRef<HTMLDivElement>()
   barWrapRef = React.createRef<HTMLDivElement>()
   qInputRef = React.createRef<HTMLInputElement>()
   /** Value the search box must snap back to when it loses focus without a
@@ -329,6 +331,25 @@ export default class App extends React.Component<{}, AppState> {
   /** Set by the clear button before its programmatic refocus, so onFocus
    *  doesn't recapture qOrig from a transient state. */
   suppressQSnap = false
+
+  /** Live strip offsets for the two marquees. The idle marquee runs at the
+   *  tick's ~33 fps; routing that through setState re-rendered the entire tree
+   *  every frame, which is what made the home screen stutter while a page
+   *  (YouTube) was alive behind it. These offsets are pure transforms, so they
+   *  are written straight to the DOM nodes and React only reads them when it
+   *  re-renders for some other reason. */
+  fxVis = 0
+  rxVis = 0
+
+  applyStripTransforms = () => {
+    const s = this.state
+    const fw = Math.max(120, s.favs.length * 120)
+    const rw = Math.max(120, s.hist.length * 120)
+    const f = this.favInnerRef.current
+    if (f) f.style.transform = `translateX(${fw > s.stripW.fav ? this.norm(this.fxVis, fw) : 0}px)`
+    const r = this.recInnerRef.current
+    if (r) r.style.transform = `translateX(${rw > s.stripW.rec ? this.norm(this.rxVis, rw) : 0}px)`
+  }
 
   measureStrips = () => {
     const fav = this.favStripRef.current?.clientWidth ?? 0
@@ -1183,13 +1204,13 @@ export default class App extends React.Component<{}, AppState> {
         up.mp = Math.max(0, s.mp - 0.12)
         if (up.mp === 0 && this.pending) {
           const fw = s.favs.length * 120
-          const o = this.norm(s.fx, fw)
+          const o = this.norm(this.fxVis, fw)
           const idx = Math.floor(((((234 - o) % fw) + fw) % fw) / 120) % s.favs.length
           const nextFavs = [...s.favs.slice(0, idx), this.pending, ...s.favs.slice(idx)]
           up.favs = nextFavs
           up.newId = this.pending.label
           up.gp = 0
-          up.fx = o
+          this.fxVis = o
           this.pending = null
           this.saveStorage()
         }
@@ -1285,9 +1306,18 @@ export default class App extends React.Component<{}, AppState> {
       }
       const idle = (k: string) => !this.dr[k] && Date.now() - (this.act[k] || 0) > 1800
       const favBusy = this.hold || s.adding || s.mp > 0 || s.gp < 1
+      let marqueeMoved = false
       if (s.screen === 'browse') {
-        if (idle('fx') && !favBusy && !s.seq && s.favs.length * 120 > s.stripW.fav) up.fx = s.fx - 0.9
-        if (idle('rx') && !s.seq && s.hist.length * 120 > s.stripW.rec) up.rx = s.rx + 0.75
+        // Marquee: advance the offsets and write the transforms directly —
+        // no setState, so an idle home screen does not re-render 33x/sec.
+        if (idle('fx') && !favBusy && !s.seq && s.favs.length * 120 > s.stripW.fav) {
+          this.fxVis -= 0.9
+          marqueeMoved = true
+        }
+        if (idle('rx') && !s.seq && s.hist.length * 120 > s.stripW.rec) {
+          this.rxVis += 0.75
+          marqueeMoved = true
+        }
       }
       if (s.nph) {
         if (s.nph === 'slide') {
@@ -1441,6 +1471,7 @@ export default class App extends React.Component<{}, AppState> {
         if (s.dw && s.dwp < 1) up.dwp = Math.min(1, s.dwp + 0.12)
         else if (!s.dw && s.dwp > 0) up.dwp = Math.max(0, s.dwp - 0.12)
       }
+      if (marqueeMoved) this.applyStripTransforms()
       if (Object.keys(up).length) this.setState(up as any)
     }, 30)
 
@@ -1911,7 +1942,11 @@ export default class App extends React.Component<{}, AppState> {
             ;(e.currentTarget as HTMLElement).setPointerCapture(e.pointerId)
           } catch {}
         }
-        this.setState({ [key]: this.state[key] + dx } as any)
+        // Direct transform write, no setState: dragging the strip must not
+        // re-render the whole app per pointer event.
+        if (key === 'fx') this.fxVis += dx
+        else this.rxVis += dx
+        this.applyStripTransforms()
       },
       onPointerUp: () => {
         if (this.dr[key]) {
@@ -1922,7 +1957,10 @@ export default class App extends React.Component<{}, AppState> {
       },
       onWheel: (e: React.WheelEvent) => {
         this.act[key] = Date.now()
-        this.setState({ [key]: this.state[key] - (e.deltaX || 0) } as any)
+        const d = -(e.deltaX || 0)
+        if (key === 'fx') this.fxVis += d
+        else this.rxVis += d
+        this.applyStripTransforms()
       },
     })
 
@@ -2799,10 +2837,11 @@ export default class App extends React.Component<{}, AppState> {
                                   }}
                                 >
                                   <div
+                                    ref={this.favInnerRef}
                                     style={{
                                       display: 'flex',
                                       width: 'max-content',
-                                      transform: `translateX(${favOver ? norm(s.fx, fw) : 0}px)`,
+                                      transform: `translateX(${favOver ? norm(this.fxVis, fw) : 0}px)`,
                                     }}
                                   >
                                     {favView.map((f, idx) => (
@@ -2970,10 +3009,11 @@ export default class App extends React.Component<{}, AppState> {
                                 }}
                               >
                                 <div
+                                  ref={this.recInnerRef}
                                   style={{
                                     display: 'flex',
                                     width: 'max-content',
-                                    transform: `translateX(${recOver ? norm(s.rx, rw) : 0}px)`,
+                                    transform: `translateX(${recOver ? norm(this.rxVis, rw) : 0}px)`,
                                   }}
                                 >
                                   {rawRecents.map((t, idx) => (
