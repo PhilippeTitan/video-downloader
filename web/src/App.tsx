@@ -375,6 +375,7 @@ export default class App extends React.Component<{}, AppState> {
   }
 
   lastPaneKey = ''
+  paneSig = ''
   lastRailKey = ''
   lastTickAt = 0
   sheetRef = React.createRef<HTMLElement>()
@@ -859,10 +860,11 @@ export default class App extends React.Component<{}, AppState> {
       }
       if (player) {
         // Shell replied with an error status (e.g. YouTube playability failure).
+        const path = player.via ? ` [${player.via}]` : ''
         this.setState({
           detectedVideo: null,
           fmt: '',
-          detectError: `YouTube analysis failed${player.status ? `: ${player.status}` : ''}.`,
+          detectError: `YouTube analysis failed${player.status ? `: ${player.status}` : ''}${path}.`,
         })
         return
       }
@@ -1499,8 +1501,41 @@ export default class App extends React.Component<{}, AppState> {
       // identical, but the shell has to place a different page in it.
       this.lastPaneKey = ''
     }
-    this.measureStrips()
-    this.syncBrowserPane()
+    // measureStrips reads clientWidth/offsetParent — a forced synchronous
+    // layout. Running it on EVERY update meant one full layout per animation
+    // frame (~33/s). It only needs to run when something that changes the
+    // layout did.
+    if (
+      prevState.screen !== this.state.screen ||
+      prevState.tabs.length !== this.state.tabs.length ||
+      prevState.sheet !== this.state.sheet ||
+      prevState.vw !== this.state.vw ||
+      prevState.vh !== this.state.vh
+    ) {
+      this.measureStrips()
+    }
+    // syncBrowserPane reads getBoundingClientRect — another forced layout. Its
+    // inputs are all in state, so a cheap signature decides whether the read is
+    // worth doing at all. `rdown` is the one phase whose rect follows the
+    // animating bar, so it always syncs.
+    const paneSig = [
+      this.state.screen,
+      this.state.webviewSrc ? 1 : 0,
+      phase,
+      this.state.sw ? 1 : 0,
+      this.state.swp > 0 ? 1 : 0,
+      this.state.tm ? 1 : 0,
+      this.state.tmp > 0 ? 1 : 0,
+      this.state.nz ? 1 : 0,
+      this.state.adding ? 1 : 0,
+      this.state.mp > 0 ? 1 : 0,
+      this.state.sheet ? 1 : 0,
+      this.state.seq?.keepUp ? 1 : 0,
+    ].join('|')
+    if (paneSig !== this.paneSig || phase === 'rdown') {
+      this.paneSig = paneSig
+      this.syncBrowserPane()
+    }
     if (
       prevState.screen !== this.state.screen ||
       prevState.jobs !== this.state.jobs ||

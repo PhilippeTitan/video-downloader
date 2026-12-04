@@ -24,6 +24,18 @@ static NSString *const kSafariDesktopUA =
 // videoId -> requestId for requests that arrive before the page is ready.
 @property (nonatomic, strong) NSMutableDictionary<NSString *, NSString *> *pendingAnalyze;
 @property (nonatomic, assign) BOOL analyzeRetryActive;
+// Detached youtube.com page used ONLY as the fetch context for analysis. The
+// browsing tab cannot be used: a YouTube link opens the youtube-nocookie.com
+// embed, and a fetch from that origin to www.youtube.com is cross-site. This
+// view shares the default data store, so it carries the same session.
+@property (nonatomic, strong) WKWebView *extractWeb;
+@property (nonatomic, assign) BOOL extractReady;
+// Which path produced the last analyze result ("page" / "native" / "none").
+// Relayed to the UI so a failure says WHICH attempt failed.
+@property (nonatomic, copy) NSString *analyzeVia;
+// What the page path answered before falling back (e.g. "page:LOGIN_REQUIRED").
+// Folded into `via` so one build tells us which gate failed.
+@property (nonatomic, copy) NSString *analyzePageStatus;
 @property (nonatomic, assign) NSInteger activeTabIndex;
 @property (nonatomic, strong) ChromeWebView *chrome;
 @property (nonatomic, strong) NSURLSession *downloadSession;
@@ -56,7 +68,8 @@ static NSString *const kSafariDesktopUA =
 - (void)runPageAnalysisInWebView:(WKWebView *)web
                          videoId:(NSString *)videoId
                        requestId:(NSString *)requestId;
-- (void)flushPendingAnalyzeForWebView:(WKWebView *)web;
+- (void)flushPendingAnalyze;
+- (void)ensureExtractWeb;
 - (void)scheduleAnalyzeRetry:(NSInteger)tick;
 // Tab mirror: the chrome pushes its tab list (source of truth) via `syncTabs`.
 - (void)applySyncTabs:(NSDictionary *)payload;
@@ -894,26 +907,52 @@ static NSString *const kVDPlayerUA =
     if (!videoId.length) {
         // Not a YouTube watchable URL — the UI falls back to treating the
         // link as a direct media stream.
+        self.analyzeVia = @"none";
         [self sendAnalyzeResult:requestId ok:NO videoDetails:nil streamingData:nil status:nil];
         return;
     }
     // The UI asks for analysis at the START of the search animation, before
-    // the page has loaded, so this usually queues and resolves on didFinish.
+    // the page has loaded, so this usually queues and resolves once the
+    // detached extract page is up.
+    self.analyzePageStatus = nil;
     self.pendingAnalyze[videoId] = requestId;
-    [self flushPendingAnalyzeForWebView:[self activeTab]];
+    [self ensureExtractWeb];
+    [self flushPendingAnalyze];
     if (self.pendingAnalyze.count) [self scheduleAnalyzeRetry:0];
 }
 
-/** Run any queued analysis whose page is now loaded and showing that video. */
-- (void)flushPendingAnalyzeForWebView:(WKWebView *)web {
-    if (!self.pendingAnalyze.count || !web || web.isLoading) return;
-    NSString *onPage = VDVideoIdFromURL(web.URL.absoluteString);
-    if (!onPage.length) return;
-    NSString *reqId = self.pendingAnalyze[onPage];
-    if (!reqId) return;
-    [self.pendingAnalyze removeObjectForKey:onPage];
-    [self runPageAnalysisInWebView:web videoId:onPage requestId:reqId];
+/** Load the detached youtube.com page that hosts the analysis fetch. */
+- (void)ensureExtractWeb {
+    if (self.extractWeb) return;
+    // Deliberately NOT browsingConfiguration: that one installs the `vd`
+    // message handler (a retain cycle per view) and the page sniffer, which
+    // would report the extract page's own videos as detections. Only the data
+    // store matters here — it is what carries the YouTube session cookies.
+    WKWebViewConfiguration *config = [WKWebViewConfiguration new];
+    config.websiteDataStore = [WKWebsiteDataStore defaultDataStore];
+    config.allowsInlineMediaPlayback = YES;
+    config.mediaTypesRequiringUserActionForPlayback = WKAudiovisualMediaTypeNone;
+    WKWebView *web = [[WKWebView alloc] initWithFrame:CGRectMake(0, 0, 1024, 768)
+                                        configuration:config];
+    web.navigationDelegate = self;
+    web.customUserAgent = kSafariDesktopUA;
+    self.extractWeb = web;   // never added to the view hierarchy: invisible
+    [web loadRequest:[NSURLRequest requestWithURL:[NSURL URLWithString:@"https://www.youtube.com/"]]];
 }
+
+/** Run every queued analysis through the extract page, once it is ready. */
+- (void)flushPendingAnalyze {
+    if (!self.pendingAnalyze.count) return;
+    if (!self.extractReady || !self.extractWeb) return;
+    NSDictionary *queued = [self.pendingAnalyze copy];
+    [self.pendingAnalyze removeAllObjects];
+    [queued enumerateKeysAndObjectsUsingBlock:^(NSString *vid, NSString *reqId, BOOL *stop) {
+        (void)stop;
+        [self runPageAnalysisInWebView:self.extractWeb videoId:vid requestId:reqId];
+    }];
+}
+
+/** Run any queued analysis whose page is now loaded and showing that video. */
 
 /** Poll for the page to land (SPA navigations never fire didFinish), then give
  *  up on the page path and fall back to the native POST so the UI still gets a
@@ -928,7 +967,7 @@ static NSString *const kVDPlayerUA =
                    dispatch_get_main_queue(), ^{
         __strong typeof(self) strongSelf = weakSelf;
         if (!strongSelf) return;
-        [strongSelf flushPendingAnalyzeForWebView:[strongSelf activeTab]];
+        [strongSelf flushPendingAnalyze];
         if (!strongSelf.pendingAnalyze.count) {
             strongSelf.analyzeRetryActive = NO;
             return;
@@ -999,11 +1038,22 @@ static NSString *const kVDPlayerUA =
         }
         NSDictionary *streaming = [parsed[@"streamingData"] isKindOfClass:NSDictionary.class]
             ? parsed[@"streamingData"] : nil;
+        NSString *status = [parsed[@"status"] isKindOfClass:NSString.class]
+            ? parsed[@"status"] : nil;
+        NSString *reason = [parsed[@"reason"] isKindOfClass:NSString.class]
+            ? parsed[@"reason"] : nil;
+        // Remember what the page path said even if we end up on the fallback:
+        // that is the difference between "the session trick failed" and "the
+        // page never loaded at all", and it costs nothing to carry.
+        if (status.length || reason.length) {
+            strongSelf.analyzePageStatus = status.length
+                ? [NSString stringWithFormat:@"page:%@", status]
+                : [NSString stringWithFormat:@"page:err %@", reason];
+        }
         if (streaming) {
             NSDictionary *details = [parsed[@"videoDetails"] isKindOfClass:NSDictionary.class]
                 ? parsed[@"videoDetails"] : nil;
-            NSString *status = [parsed[@"status"] isKindOfClass:NSString.class]
-                ? parsed[@"status"] : nil;
+            strongSelf.analyzeVia = @"page";
             [strongSelf sendAnalyzeResult:requestId
                                        ok:YES
                              videoDetails:details
@@ -1017,6 +1067,7 @@ static NSString *const kVDPlayerUA =
 }
 
 - (void)analyzeWithNativeRequest:(NSString *)videoId requestId:(NSString *)requestId {
+    self.analyzeVia = @"native";
     if (!videoId.length) {
         [self sendAnalyzeResult:requestId ok:NO videoDetails:nil streamingData:nil status:nil];
         return;
@@ -1088,6 +1139,14 @@ static NSString *const kVDPlayerUA =
     payload[@"id"] = requestId;
     payload[@"ok"] = @(ok);
     if (status) payload[@"status"] = status;
+    NSString *via = self.analyzeVia;
+    if ([via isEqualToString:@"native"] && self.analyzePageStatus.length) {
+        // The page path ran first and got a definite answer — say so, otherwise
+        // a native LOGIN_REQUIRED hides the fact that the session attempt was
+        // made and what it returned.
+        via = [NSString stringWithFormat:@"native after %@", self.analyzePageStatus];
+    }
+    if (via.length) payload[@"via"] = via;
     if (details) payload[@"videoDetails"] = details;
     if (streaming) payload[@"streamingData"] = streaming;
     [self sendToChrome:@{
@@ -1295,9 +1354,12 @@ static NSString *const kVDPlayerUA =
 }
 
 - (void)webView:(WKWebView *)webView didFinishNavigation:(WKNavigation *)navigation {
-    // A queued analysis can resolve the moment its page is ready — that is the
-    // whole point of running the innertube call inside the page.
-    [self flushPendingAnalyzeForWebView:webView];
+    // The detached extract page just came up: queued analyses can run now.
+    if (webView == self.extractWeb) {
+        self.extractReady = YES;
+        [self flushPendingAnalyze];
+        return;
+    }
     if (![self shouldRelayLoadForWebView:webView]) return;
     [self relayPageLoadState:@"end" url:webView.URL.absoluteString message:nil];
     [self relayNavStateForWebView:webView];

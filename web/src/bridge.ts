@@ -247,8 +247,11 @@ export function requestExportAll(): boolean {
 
 export interface PlayerAnalysis {
   ok?: boolean
-  /** YouTube's playability status string (e.g. LOGIN_REQUIRED, ERROR, UNPLAYABLE) — present when YouTube itself rejected the video. */
+  /** YouTube's playability status string (e.g. LOGIN_REQUIRED, ERROR, UNPLAYABLE) - present when YouTube itself rejected the video. */
   status?: string
+  /** Which shell path produced this result: 'page' (ran inside youtube.com,
+   *  carries the session), 'native' (fallback POST, no session) or 'none'. */
+  via?: string
   videoDetails?: Record<string, any>
   streamingData?: Record<string, any>
 }
