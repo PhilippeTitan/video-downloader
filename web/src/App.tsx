@@ -1488,11 +1488,19 @@ export default class App extends React.Component<{}, AppState> {
     if (prevState.tabs.length !== this.state.tabs.length) {
       debugLog(`tabs ${prevState.tabs.length} -> ${this.state.tabs.length} ci=${this.state.ci}`)
     }
-    this.syncBrowserPane()
-    this.measureStrips()
+    // ORDER MATTERS: the shell resolves `browserPane` against ITS active tab.
+    // Posting the pane before the tab list mirrored the switch made the shell
+    // place the tab we just LEFT into the pane, and then the sync flipped the
+    // active tab and reset the pane — the page ended up full-screen behind the
+    // opaque chrome, so you heard the video but saw nothing.
     if (prevState.tabs !== this.state.tabs || prevState.ci !== this.state.ci) {
       this.pushTabSync()
+      // Force the pane to be re-posted for the new active tab: the rect may be
+      // identical, but the shell has to place a different page in it.
+      this.lastPaneKey = ''
     }
+    this.measureStrips()
+    this.syncBrowserPane()
     if (
       prevState.screen !== this.state.screen ||
       prevState.jobs !== this.state.jobs ||

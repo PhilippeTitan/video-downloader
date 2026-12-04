@@ -19,6 +19,11 @@ static NSString *const kSafariDesktopUA =
 // for the tab list and pushes it via `syncTabs`; this map keeps each tab's
 // live page (and its playback) alive across switches.
 @property (nonatomic, strong) NSMutableDictionary<NSString *, WKWebView *> *tabViewsById;
+// Page-context analysis: the innertube POST must run INSIDE the loaded
+// YouTube page so it carries that page's session (see runPageAnalysis…).
+// videoId -> requestId for requests that arrive before the page is ready.
+@property (nonatomic, strong) NSMutableDictionary<NSString *, NSString *> *pendingAnalyze;
+@property (nonatomic, assign) BOOL analyzeRetryActive;
 @property (nonatomic, assign) NSInteger activeTabIndex;
 @property (nonatomic, strong) ChromeWebView *chrome;
 @property (nonatomic, strong) NSURLSession *downloadSession;
@@ -43,9 +48,16 @@ static NSString *const kSafariDesktopUA =
 @property (nonatomic, assign) BOOL paneRevealed;
 // Chevron enablement + live URL per tab, relayed to the chrome as `navState`.
 - (void)relayNavStateForWebView:(WKWebView *)web;
-// On-device analysis: the shipped app has no HTTP server, so the shell fetches
-// the page and returns ytInitialPlayerResponse to the UI's TS extractor.
+// On-device analysis: the shipped app has no HTTP server, so the shell asks the
+// LOADED page for the player response (that page's session is what YouTube
+// accepts) and hands it to the UI's TS extractor.
 - (void)analyzeURLString:(NSString *)urlString requestId:(NSString *)requestId;
+- (void)analyzeWithNativeRequest:(NSString *)videoId requestId:(NSString *)requestId;
+- (void)runPageAnalysisInWebView:(WKWebView *)web
+                         videoId:(NSString *)videoId
+                       requestId:(NSString *)requestId;
+- (void)flushPendingAnalyzeForWebView:(WKWebView *)web;
+- (void)scheduleAnalyzeRetry:(NSInteger)tick;
 // Tab mirror: the chrome pushes its tab list (source of truth) via `syncTabs`.
 - (void)applySyncTabs:(NSDictionary *)payload;
 - (void)sendAnalyzeResult:(NSString *)requestId
@@ -101,6 +113,7 @@ static NSString *const kSafariDesktopUA =
     self.view.backgroundColor = UIColor.blackColor;
     self.tabs = [NSMutableArray array];
     self.tabViewsById = [NSMutableDictionary dictionary];
+    self.pendingAnalyze = [NSMutableDictionary dictionary];
     self.activeTabIndex = 0;
     self.taskJobMap = [NSMutableDictionary dictionary];
     self.jobTaskMap = [NSMutableDictionary dictionary];
@@ -731,17 +744,16 @@ static UIColor *VDHexRGBA(unsigned hex, CGFloat a) {
     // repaint the whole page — that was the blank "loading" flash on every
     // tab switch. Visibility is alpha only: inactive tabs keep their live
     // pages (and playback) mounted and come back instantly, like Safari.
-    if (switched && previousActive && previousActive != current
-        && [next containsObject:previousActive]) {
-        // The tab we are leaving may be parked in the clipped pane slot.
-        [self resetPaneForWebView:previousActive];
-        if (!previousActive.superview) {
-            [self.view insertSubview:previousActive belowSubview:self.chrome];
-        }
-        previousActive.frame = self.view.bounds;
-        previousActive.alpha = 0.0;
-        previousActive.userInteractionEnabled = NO;
+    //
+    // If the page slot is open, the switch is a CUT inside it: the incoming
+    // page takes the outgoing page's frame in the same container, so there is
+    // no reset + fade-through-blank (that read as "the visuals dropped").
+    BOOL paneUp = (self.paneContainer != nil && self.paneRevealed && !self.paneContainer.hidden);
+    CGRect paneFrame = CGRectZero;
+    if (paneUp && previousActive && previousActive.superview == self.paneContainer) {
+        paneFrame = previousActive.frame;
     }
+
     for (WKWebView *web in next) {
         if (!web.superview) {
             web.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
@@ -752,7 +764,19 @@ static UIColor *VDHexRGBA(unsigned hex, CGFloat a) {
         web.alpha = on ? 1.0 : 0.0;
         web.userInteractionEnabled = on;
     }
-    if (switched || !current.superview) {
+
+    if (switched && paneUp && paneFrame.size.width > 0) {
+        current.autoresizingMask = UIViewAutoresizingNone;
+        current.layer.cornerRadius = 0;   // the container clips
+        current.layer.masksToBounds = NO;
+        [self.paneContainer addSubview:current];
+        current.frame = paneFrame;
+        [self.paneContainer bringSubviewToFront:current];
+        [self.view bringSubviewToFront:self.paneContainer];
+        current.alpha = 1.0;
+        current.userInteractionEnabled = YES;
+        self.paneRevealed = YES;
+    } else if (switched || !current.superview) {
         [self resetPaneForWebView:current];
         current.frame = self.view.bounds;
         [self.view insertSubview:current belowSubview:self.chrome];
@@ -856,6 +880,15 @@ static NSString *const kVDPlayerEndpoint =
 static NSString *const kVDPlayerUA =
     @"com.google.android.apps.youtube.vr.oculus/1.60.19 (Linux; U; Android 12; en_US) gzip";
 
+/**
+ * Entry point from the chrome's `analyze` action.
+ *
+ * The reason the app used to report `Login required` is NOT the network: the
+ * same innertube call that answers LOGIN_REQUIRED from NSURLSession returns
+ * `status: OK` with 27 plain, un-ciphered URLs when it runs INSIDE the loaded
+ * YouTube page, because then it carries that page's cookies/session. So the
+ * page is asked first; the native POST is only a fallback.
+ */
 - (void)analyzeURLString:(NSString *)urlString requestId:(NSString *)requestId {
     NSString *videoId = VDVideoIdFromURL(urlString);
     if (!videoId.length) {
@@ -864,7 +897,130 @@ static NSString *const kVDPlayerUA =
         [self sendAnalyzeResult:requestId ok:NO videoDetails:nil streamingData:nil status:nil];
         return;
     }
+    // The UI asks for analysis at the START of the search animation, before
+    // the page has loaded, so this usually queues and resolves on didFinish.
+    self.pendingAnalyze[videoId] = requestId;
+    [self flushPendingAnalyzeForWebView:[self activeTab]];
+    if (self.pendingAnalyze.count) [self scheduleAnalyzeRetry:0];
+}
 
+/** Run any queued analysis whose page is now loaded and showing that video. */
+- (void)flushPendingAnalyzeForWebView:(WKWebView *)web {
+    if (!self.pendingAnalyze.count || !web || web.isLoading) return;
+    NSString *onPage = VDVideoIdFromURL(web.URL.absoluteString);
+    if (!onPage.length) return;
+    NSString *reqId = self.pendingAnalyze[onPage];
+    if (!reqId) return;
+    [self.pendingAnalyze removeObjectForKey:onPage];
+    [self runPageAnalysisInWebView:web videoId:onPage requestId:reqId];
+}
+
+/** Poll for the page to land (SPA navigations never fire didFinish), then give
+ *  up on the page path and fall back to the native POST so the UI still gets a
+ *  named YouTube status instead of a silent timeout. */
+- (void)scheduleAnalyzeRetry:(NSInteger)tick {
+    if (tick == 0) {
+        if (self.analyzeRetryActive) return;
+        self.analyzeRetryActive = YES;
+    }
+    __weak typeof(self) weakSelf = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.2 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        __strong typeof(self) strongSelf = weakSelf;
+        if (!strongSelf) return;
+        [strongSelf flushPendingAnalyzeForWebView:[strongSelf activeTab]];
+        if (!strongSelf.pendingAnalyze.count) {
+            strongSelf.analyzeRetryActive = NO;
+            return;
+        }
+        if (tick >= 9) {
+            strongSelf.analyzeRetryActive = NO;
+            NSDictionary *left = [strongSelf.pendingAnalyze copy];
+            [strongSelf.pendingAnalyze removeAllObjects];
+            [left enumerateKeysAndObjectsUsingBlock:^(NSString *vid, NSString *reqId, BOOL *stop) {
+                (void)stop;
+                [strongSelf analyzeWithNativeRequest:vid requestId:reqId];
+            }];
+            return;
+        }
+        [strongSelf scheduleAnalyzeRetry:tick + 1];
+    });
+}
+
+/** Ask the loaded page for the player response. Runs in the page's own world so
+ *  `fetch(..., credentials:'include')` sends the YouTube session cookies. */
+- (void)runPageAnalysisInWebView:(WKWebView *)web
+                         videoId:(NSString *)videoId
+                       requestId:(NSString *)requestId {
+    if (!web) {
+        [self analyzeWithNativeRequest:videoId requestId:requestId];
+        return;
+    }
+    NSString *script =
+        @"const res = await fetch('https://www.youtube.com/youtubei/v1/player?prettyPrint=false', {"
+         "  method: 'POST',"
+         "  credentials: 'include',"
+         "  headers: {"
+         "    'Content-Type': 'application/json',"
+         "    'X-Youtube-Client-Name': '28',"
+         "    'X-Youtube-Client-Version': '1.60.19'"
+         "  },"
+         "  body: JSON.stringify({"
+         "    context: { client: { clientName: 'ANDROID_VR', clientVersion: '1.60.19',"
+         "                         androidSdkVersion: 34, hl: 'en', gl: 'US' } },"
+         "    videoId: videoId,"
+         "    contentCheckOk: true,"
+         "    racyCheckOk: true"
+         "  })"
+         "});"
+         "if (!res.ok) return JSON.stringify({ http: res.status });"
+         "const j = await res.json();"
+         "const ps = j.playabilityStatus || {};"
+         "return JSON.stringify({"
+         "  status: ps.status || null,"
+         "  reason: ps.reason || null,"
+         "  videoDetails: j.videoDetails || null,"
+         "  streamingData: j.streamingData || null"
+         "});";
+    __weak typeof(self) weakSelf = self;
+    [web callAsyncJavaScript:script
+                   arguments:@{ @"videoId": videoId }
+                     inFrame:nil
+              inContentWorld:WKContentWorld.pageWorld
+           completionHandler:^(id result, NSError *error) {
+        __strong typeof(self) strongSelf = weakSelf;
+        if (!strongSelf) return;
+        (void)error;
+        NSString *json = [result isKindOfClass:NSString.class] ? (NSString *)result : nil;
+        NSDictionary *parsed = nil;
+        if (json.length) {
+            parsed = [NSJSONSerialization JSONObjectWithData:[json dataUsingEncoding:NSUTF8StringEncoding]
+                                                     options:0 error:NULL];
+        }
+        NSDictionary *streaming = [parsed[@"streamingData"] isKindOfClass:NSDictionary.class]
+            ? parsed[@"streamingData"] : nil;
+        if (streaming) {
+            NSDictionary *details = [parsed[@"videoDetails"] isKindOfClass:NSDictionary.class]
+                ? parsed[@"videoDetails"] : nil;
+            NSString *status = [parsed[@"status"] isKindOfClass:NSString.class]
+                ? parsed[@"status"] : nil;
+            [strongSelf sendAnalyzeResult:requestId
+                                       ok:YES
+                             videoDetails:details
+                            streamingData:streaming
+                                  status:status];
+            return;
+        }
+        // Page refused or the script failed — still try the native POST.
+        [strongSelf analyzeWithNativeRequest:videoId requestId:requestId];
+    }];
+}
+
+- (void)analyzeWithNativeRequest:(NSString *)videoId requestId:(NSString *)requestId {
+    if (!videoId.length) {
+        [self sendAnalyzeResult:requestId ok:NO videoDetails:nil streamingData:nil status:nil];
+        return;
+    }
     NSDictionary *body = @{
         @"context": @{
             @"client": @{
@@ -1139,6 +1295,9 @@ static NSString *const kVDPlayerUA =
 }
 
 - (void)webView:(WKWebView *)webView didFinishNavigation:(WKNavigation *)navigation {
+    // A queued analysis can resolve the moment its page is ready — that is the
+    // whole point of running the innertube call inside the page.
+    [self flushPendingAnalyzeForWebView:webView];
     if (![self shouldRelayLoadForWebView:webView]) return;
     [self relayPageLoadState:@"end" url:webView.URL.absoluteString message:nil];
     [self relayNavStateForWebView:webView];

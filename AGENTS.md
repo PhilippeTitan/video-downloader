@@ -80,6 +80,15 @@ Apple ID at install time. That is expected, not a bug.
   start Metro directly with `node ../tools/expo-start.cjs`.
 - **`expo-app/AGENTS.md` is corrupt** (2,598 null bytes). It contains nothing.
   This root file is the source of truth.
+- **Never `removeFromSuperview` a browsing `WKWebView` to hide it.** Detaching
+  tears down its render surface, so re-adding repaints the whole page — that was
+  the blank flash on every tab switch. Hide with `alpha` +
+  `userInteractionEnabled`; every tab's view stays mounted.
+- **YouTube analysis must run INSIDE the loaded page.** The same innertube POST
+  that answers `LOGIN_REQUIRED` from `NSURLSession` returns `status: OK` with 27
+  plain, un-ciphered URLs when executed in the page's content world with
+  `credentials:'include'` — the gate is the missing session, not the IP. Native
+  POST is only the fallback (`analyzeWithNativeRequest:`).
 
 ## Repo layout
 
