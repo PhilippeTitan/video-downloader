@@ -241,6 +241,8 @@ export class LocalEngine implements ApiClient {
     const format = STANDARD_FORMATS.find((f) => f.id === request.formatId) ?? STANDARD_FORMATS[0]
     const id = `job-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`
     const isAudio = format.kind === 'audio'
+    // Use the caller-provided ext if available (YouTube audio itags → m4a)
+    const ext = request.ext || format.ext
 
     const job: DownloadJob = {
       id,
@@ -249,7 +251,7 @@ export class LocalEngine implements ApiClient {
       thumbnailUrl: request.thumbnailUrl,
       formatId: format.id,
       formatLabel: format.label,
-      ext: format.ext,
+      ext,
       status: 'downloading',
       receivedBytes: 0,
       totalBytes: format.filesizeBytes,
@@ -267,7 +269,7 @@ export class LocalEngine implements ApiClient {
       sendNativeAction('startDownload', {
         id,
         url: request.url,
-        ext: format.ext,
+        ext,
         title: job.title,
         isAudio,
         isPrivate: !!request.private,

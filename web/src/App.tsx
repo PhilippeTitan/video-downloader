@@ -1,6 +1,8 @@
 import React from 'react'
 import { hasNativeShell, requestGoBack, requestGoForward, requestBrowserPane, requestReload, onNavState, requestNavigation, requestSyncTabs, debugLog, sendNativeAction } from './bridge'
 import type { BrowserPaneRect } from './bridge'
+import { LocalEngine } from './api'
+import type { ApiClient } from './api'
 
 interface FavItem {
   label: string
@@ -28,7 +30,7 @@ interface LibItem {
 }
 
 interface JobItem {
-  id: number
+  id: string
   title: string
   fmtLabel: string
   pct: number
@@ -273,6 +275,7 @@ function resolveWebTarget(text: string): { src: string; url: string; domain: str
 }
 
 export default class App extends React.Component<{}, AppState> {
+  engine: ApiClient = new LocalEngine()
   t: any = null
   tick: any = null
   dr: Record<string, boolean> = {}
@@ -626,6 +629,57 @@ export default class App extends React.Component<{}, AppState> {
         this.triggerRefresh()
       } else if (data.type === 'nav' && data.payload?.url) {
         this.setState({ webviewUrl: data.payload.url })
+      } else if (data.type === 'download-progress') {
+        // Native shell reports real download progress — update the matching job by id
+        const { id, receivedBytes, totalBytes, status } = data.payload || {}
+        if (id) {
+          this.setState((prev) => {
+            const updatedJobs = prev.jobs.map((j) => {
+              if (j.id !== id) return j
+              if (status === 'complete') return { ...j, pct: 100, status: 'done' as const }
+              if (status === 'error') return { ...j, status: 'failed' as const }
+              const pct = totalBytes ? Math.min(100, Math.round((receivedBytes / totalBytes) * 100)) : j.pct
+              return { ...j, pct }
+            })
+
+            // When a native download completes, add it to the Library
+            const completedJob = updatedJobs.find((j) => j.id === id && status === 'complete')
+            const wasAlreadyDone = prev.jobs.find((j) => j.id === id)?.status === 'done'
+            if (completedJob && !wasAlreadyDone) {
+              const isFmt1080 = completedJob.fmtLabel.includes('1080')
+              const isFmt480 = completedJob.fmtLabel.includes('480')
+              const sizeStr = completedJob.audio ? '9.4 MB' : isFmt1080 ? '185 MB' : isFmt480 ? '39 MB' : '84 MB'
+              const mbNum = completedJob.audio ? 9 : isFmt1080 ? 185 : isFmt480 ? 39 : 84
+              const newLibItem: LibItem = {
+                id: `lib-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+                title: completedJob.title,
+                fmt: completedJob.fmtLabel,
+                size: sizeStr,
+                when: 'Just now',
+                dur: 'Media',
+                audio: !!completedJob.audio,
+                mb: mbNum,
+                isNew: true,
+                src: completedJob.src || '',
+              }
+              const nextDh: DhRow = {
+                title: completedJob.title,
+                fmt: completedJob.fmtLabel,
+                when: 'Just now',
+                status: 'Completed',
+                ink: '#3ecf8e',
+              }
+              return {
+                jobs: updatedJobs,
+                lib: [newLibItem, ...prev.lib],
+                dhRows: [nextDh, ...prev.dhRows],
+              }
+            }
+            return { jobs: updatedJobs, lib: prev.lib, dhRows: prev.dhRows }
+          })
+          // Persist after state update
+          setTimeout(() => this.saveStorage(), 100)
+        }
       } else if (data.type === 'rail' && data.payload?.item) {
         // Native nav-rail / FAB tap (the shell draws both above the page).
         const item = data.payload.item
@@ -952,8 +1006,10 @@ export default class App extends React.Component<{}, AppState> {
     window.addEventListener('orientationchange', this.handleResize)
     window.addEventListener('message', this.handleMessage)
 
-    // Download jobs progress ticker
+    // Download jobs progress ticker — only simulates in standalone browser mode.
+    // In the native shell, real download-progress events drive the UI instead.
     this.t = setInterval(() => {
+      if (hasNativeShell()) return // native shell sends real progress events
       const js = this.state.jobs
       if (!js.some((j) => j.status === 'downloading')) return
 
@@ -1399,7 +1455,7 @@ export default class App extends React.Component<{}, AppState> {
     return Math.round((((v % w) + w) % w) - w)
   }
 
-  startDownload = () => {
+  startDownload = async () => {
     const s = this.state
     const video = s.detectedVideo
     const f = video?.formats.find((x) => x.id === s.fmt) || video?.formats[0] || {
@@ -1409,20 +1465,46 @@ export default class App extends React.Component<{}, AppState> {
     }
 
     const title = video?.title || 'Downloaded Video'
-    const isAudio = f.id.startsWith('a')
-    const newJob: JobItem = {
-      id: Date.now(),
+    const isAudio = f.id.startsWith('a') || f.id.startsWith('14')
+
+    // Resolve the actual stream URL — YouTube URLs expire, so fetch fresh at download time
+    let streamUrl = video?.url || ''
+    let streamExt = ''
+    if (streamUrl && (streamUrl.includes('youtube.com') || streamUrl.includes('youtu.be'))) {
+      try {
+        const res = await fetch(`/api/stream-url?url=${encodeURIComponent(streamUrl)}&format=${encodeURIComponent(f.id)}`)
+        if (res.ok) {
+          const data = await res.json()
+          if (data?.url) streamUrl = data.url
+          if (data?.ext) streamExt = data.ext
+        }
+      } catch {}
+    }
+
+    // Create the download job via the engine — this sends startDownload to
+    // the native shell and persists to localStorage.
+    const job = await this.engine.createDownload({
+      url: streamUrl,
+      formatId: f.id,
+      title,
+      durationSec: video?.durationSec,
+      ext: streamExt || undefined,
+    })
+
+    // Add to the UI's job list using the SAME id as the engine/native shell
+    const uiJob: JobItem = {
+      id: job.id,
       title,
       fmtLabel: f.label,
       pct: 0,
       status: 'downloading',
-      src: video?.url || '',
+      src: streamUrl,
       audio: isAudio,
     }
 
     this.setState({
       sheet: false,
-      jobs: [newJob, ...s.jobs],
+      jobs: [uiJob, ...s.jobs],
     })
   }
 

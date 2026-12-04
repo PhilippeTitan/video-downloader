@@ -97,47 +97,186 @@ export async function searchVideos(query: string): Promise<SearchResult[]> {
   return []
 }
 
+/** Extract the ytInitialPlayerResponse JSON from a YouTube watch page. */
+async function fetchYouTubePlayerData(pageUrl: string): Promise<any | null> {
+  try {
+    const res = await fetch(pageUrl, {
+      headers: {
+        'User-Agent':
+          'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.7 Safari/605.1.15',
+        'Accept-Language': 'en-US,en;q=0.9',
+      },
+    })
+    if (!res.ok) return null
+    const html = await res.text()
+    const marker = 'ytInitialPlayerResponse = '
+    const start = html.indexOf(marker)
+    if (start === -1) return null
+    const jsonStart = start + marker.length
+    // The JSON ends at the first semicolon at depth 0 (handles nested objects).
+    let depth = 0
+    let inString = false
+    let escape = false
+    for (let i = jsonStart; i < html.length; i++) {
+      const ch = html[i]
+      if (escape) { escape = false; continue }
+      if (ch === '\\') { escape = true; continue }
+      if (ch === '"') { inString = !inString; continue }
+      if (inString) continue
+      if (ch === '{') depth++
+      else if (ch === '}') { depth--; if (depth === 0) {
+        try { return JSON.parse(html.slice(jsonStart, i + 1)) } catch { return null }
+      } }
+    }
+  } catch (err) {
+    console.warn('[server] fetchYouTubePlayerData error:', err)
+  }
+  return null
+}
+
+/** Extract itag-keyed formats from streamingData (both muxed and adaptive). */
+function extractFormats(streamingData: any): { id: string; label: string; ext: string; kind: string; height?: number; fps?: number; vcodec?: string; acodec?: string; bitrateKbps?: number; filesizeBytes?: number; url?: string }[] {
+  const formats: any[] = []
+  const seen = new Set<number>()
+
+  // Progressive (muxed audio+video) — simplest to download
+  for (const f of streamingData?.formats || []) {
+    if (!f.url || !f.itag) continue
+    if (seen.has(f.itag)) continue
+    seen.add(f.itag)
+    formats.push({
+      id: String(f.itag),
+      label: `${f.height || '?'}p`,
+      ext: f.mimeType?.includes('webm') ? 'webm' : 'mp4',
+      kind: 'video',
+      height: f.height,
+      fps: f.fps,
+      vcodec: f.qualityLabel,
+      filesizeBytes: f.contentLength ? parseInt(f.contentLength) : undefined,
+      url: f.url,
+    })
+  }
+
+  // Adaptive video-only (no audio) — note: needs separate audio for playback
+  for (const f of streamingData?.adaptiveFormats || []) {
+    if (!f.url || !f.itag) continue
+    if (seen.has(f.itag)) continue
+    if (!f.mimeType?.startsWith('video/')) continue // skip audio-only adaptive
+    seen.add(f.itag)
+    formats.push({
+      id: String(f.itag),
+      label: `${f.height || '?'}p (adaptive)`,
+      ext: f.mimeType?.includes('webm') ? 'webm' : 'mp4',
+      kind: 'video',
+      height: f.height,
+      fps: f.fps,
+      vcodec: f.qualityLabel,
+      filesizeBytes: f.contentLength ? parseInt(f.contentLength) : undefined,
+      url: f.url,
+    })
+  }
+
+  // Audio-only adaptive
+  for (const f of streamingData?.adaptiveFormats || []) {
+    if (!f.url || !f.itag) continue
+    if (seen.has(f.itag)) continue
+    if (!f.mimeType?.startsWith('audio/')) continue
+    seen.add(f.itag)
+    formats.push({
+      id: String(f.itag),
+      label: `Audio ${Math.round((f.averageBitrate || f.bitrate || 128000) / 1000)}kbps`,
+      ext: f.mimeType?.includes('webm') ? 'webm' : 'm4a',
+      kind: 'audio',
+      bitrateKbps: Math.round((f.averageBitrate || f.bitrate || 128000) / 1000),
+      acodec: f.mimeType,
+      filesizeBytes: f.contentLength ? parseInt(f.contentLength) : undefined,
+      url: f.url,
+    })
+  }
+
+  // Sort: video by height desc, then audio by bitrate desc
+  formats.sort((a, b) => {
+    if (a.kind !== b.kind) return a.kind === 'video' ? -1 : 1
+    if (a.kind === 'video') return (b.height || 0) - (a.height || 0)
+    return (b.bitrateKbps || 0) - (a.bitrateKbps || 0)
+  })
+
+  return formats
+}
+
 export async function analyzeVideoUrl(url: string) {
   let title = 'Detected Media Video'
   let thumbnail = ''
   let durationSec = 0
   let isAudio = false
+  let formats: any[] = []
 
   try {
     if (url.includes('youtube.com') || url.includes('youtu.be')) {
-      const oembedRes = await fetch(`https://www.youtube.com/oembed?url=${encodeURIComponent(url)}&format=json`)
-      if (oembedRes.ok) {
-        const data = (await oembedRes.json()) as any
-        if (data?.title) title = data.title
-        if (data?.thumbnail_url) thumbnail = data.thumbnail_url
-      }
+      // Extract video ID
       const vidMatch = url.match(/(?:v=|embed\/|youtu\.be\/)([a-zA-Z0-9_-]{11})/)
-      if (vidMatch && !thumbnail) {
-        thumbnail = `https://i.ytimg.com/vi/${vidMatch[1]}/hqdefault.jpg`
+      const videoId = vidMatch?.[1]
+
+      // Fetch the watch page and parse ytInitialPlayerResponse for real stream data
+      const watchUrl = videoId ? `https://www.youtube.com/watch?v=${videoId}` : url
+      const playerData = await fetchYouTubePlayerData(watchUrl)
+
+      if (playerData) {
+        const details = playerData.videoDetails
+        if (details?.title) title = details.title
+        if (details?.thumbnail?.thumbnails?.length) {
+          thumbnail = details.thumbnail.thumbnails[details.thumbnail.thumbnails.length - 1].url
+        }
+        if (details?.lengthSeconds) durationSec = parseInt(details.lengthSeconds) || 0
+
+        const streamingFormats = extractFormats(playerData.streamingData)
+        if (streamingFormats.length > 0) {
+          formats = streamingFormats
+        }
+      }
+
+      // Fallback: oEmbed for title/thumbnail if player data didn't have them
+      if (!thumbnail || title === 'Detected Media Video') {
+        try {
+          const oembedRes = await fetch(`https://www.youtube.com/oembed?url=${encodeURIComponent(url)}&format=json`)
+          if (oembedRes.ok) {
+            const data = (await oembedRes.json()) as any
+            if (data?.title && title === 'Detected Media Video') title = data.title
+            if (data?.thumbnail_url && !thumbnail) thumbnail = data.thumbnail_url
+          }
+        } catch {}
+      }
+      if (!thumbnail && videoId) {
+        thumbnail = `https://i.ytimg.com/vi/${videoId}/hqdefault.jpg`
       }
     } else if (url.endsWith('.mp4') || url.endsWith('.mov') || url.endsWith('.webm')) {
       const fileName = url.split('/').pop()?.split('?')[0] || 'Media Video'
       title = decodeURIComponent(fileName).replace(/[-_+]/g, ' ')
+      formats = [{ id: 'orig', label: 'Original Stream', ext: 'mp4', kind: 'video', url }]
     } else if (url.endsWith('.m4a') || url.endsWith('.mp3')) {
       isAudio = true
       const fileName = url.split('/').pop()?.split('?')[0] || 'Audio Track'
       title = decodeURIComponent(fileName).replace(/[-_+]/g, ' ')
+      formats = [{ id: 'orig', label: 'Original Audio', ext: 'm4a', kind: 'audio', url }]
     }
   } catch (err) {
     console.warn('[server] Error analyzing URL:', err)
   }
 
-  const formats = isAudio
-    ? [
-        { id: 'a-m4a', label: 'Audio only (m4a)', ext: 'm4a', kind: 'audio', bitrateKbps: 256, filesizeBytes: 8_500_000 },
-        { id: 'a-mp3', label: 'MP3 High Quality', ext: 'mp3', kind: 'audio', bitrateKbps: 320, filesizeBytes: 11_200_000 },
-      ]
-    : [
-        { id: 'v-1080', label: '1080p Full HD MP4', ext: 'mp4', kind: 'video', height: 1080, fps: 60, filesizeBytes: 185_000_000 },
-        { id: 'v-720', label: '720p HD MP4', ext: 'mp4', kind: 'video', height: 720, fps: 30, filesizeBytes: 84_000_000 },
-        { id: 'v-480', label: '480p SD MP4', ext: 'mp4', kind: 'video', height: 480, fps: 30, filesizeBytes: 39_000_000 },
-        { id: 'a-m4a', label: 'Audio only (m4a)', ext: 'm4a', kind: 'audio', bitrateKbps: 128, filesizeBytes: 6_800_000 },
-      ]
+  // Fallback formats if nothing was extracted
+  if (formats.length === 0) {
+    formats = isAudio
+      ? [
+          { id: 'a-m4a', label: 'Audio only (m4a)', ext: 'm4a', kind: 'audio', bitrateKbps: 256, filesizeBytes: 8_500_000 },
+          { id: 'a-mp3', label: 'MP3 High Quality', ext: 'mp3', kind: 'audio', bitrateKbps: 320, filesizeBytes: 11_200_000 },
+        ]
+      : [
+          { id: 'v-1080', label: '1080p Full HD MP4', ext: 'mp4', kind: 'video', height: 1080, fps: 60, filesizeBytes: 185_000_000 },
+          { id: 'v-720', label: '720p HD MP4', ext: 'mp4', kind: 'video', height: 720, fps: 30, filesizeBytes: 84_000_000 },
+          { id: 'v-480', label: '480p SD MP4', ext: 'mp4', kind: 'video', height: 480, fps: 30, filesizeBytes: 39_000_000 },
+          { id: 'a-m4a', label: 'Audio only (m4a)', ext: 'm4a', kind: 'audio', bitrateKbps: 128, filesizeBytes: 6_800_000 },
+        ]
+  }
 
   return {
     url,
@@ -146,6 +285,37 @@ export async function analyzeVideoUrl(url: string) {
     durationSec,
     formats,
   }
+}
+
+/**
+ * Resolve the actual stream URL for a specific format (YouTube itag or direct URL).
+ * Called at download time — YouTube URLs expire, so freshness matters.
+ */
+export async function resolveStreamUrl(pageUrl: string, formatId: string): Promise<{ url: string; ext: string; label: string } | null> {
+  // Direct media URL — the URL IS the stream
+  if (/\.(mp4|mov|webm|m4v|m3u8|m4a|mp3)(\?|$)/i.test(pageUrl) && formatId === 'orig') {
+    const ext = pageUrl.match(/\.(mp4|mov|webm|m4v|m3u8|m4a|mp3)/i)?.[1] || 'mp4'
+    return { url: pageUrl, ext, label: 'Original' }
+  }
+
+  if (pageUrl.includes('youtube.com') || pageUrl.includes('youtu.be')) {
+    const vidMatch = pageUrl.match(/(?:v=|embed\/|youtu\.be\/)([a-zA-Z0-9_-]{11})/)
+    const videoId = vidMatch?.[1]
+    if (!videoId) return null
+
+    const playerData = await fetchYouTubePlayerData(`https://www.youtube.com/watch?v=${videoId}`)
+    if (!playerData) return null
+
+    const allFormats = extractFormats(playerData.streamingData)
+    const match = allFormats.find((f) => f.id === formatId)
+    if (match?.url) {
+      return { url: match.url, ext: match.ext, label: match.label }
+    }
+    return null
+  }
+
+  // Unknown provider — pass the URL through
+  return { url: pageUrl, ext: 'mp4', label: 'Direct' }
 }
 
 export function handleApiMiddleware(req: IncomingMessage, res: ServerResponse, next: () => void) {
@@ -171,6 +341,30 @@ export function handleApiMiddleware(req: IncomingMessage, res: ServerResponse, n
       res.setHeader('Content-Type', 'application/json')
       res.setHeader('Access-Control-Allow-Origin', '*')
       res.end(JSON.stringify(info))
+    }).catch((err) => {
+      res.statusCode = 500
+      res.end(JSON.stringify({ error: String(err) }))
+    })
+    return
+  }
+
+  if (pathname === '/api/stream-url') {
+    const pageUrl = parsedUrl.searchParams.get('url') || ''
+    const formatId = parsedUrl.searchParams.get('format') || ''
+    if (!pageUrl || !formatId) {
+      res.statusCode = 400
+      res.end(JSON.stringify({ error: 'url and format params required' }))
+      return
+    }
+    resolveStreamUrl(pageUrl, formatId).then((result) => {
+      res.setHeader('Content-Type', 'application/json')
+      res.setHeader('Access-Control-Allow-Origin', '*')
+      if (result) {
+        res.end(JSON.stringify(result))
+      } else {
+        res.statusCode = 404
+        res.end(JSON.stringify({ error: 'Could not resolve stream URL for this format' }))
+      }
     }).catch((err) => {
       res.statusCode = 500
       res.end(JSON.stringify({ error: String(err) }))

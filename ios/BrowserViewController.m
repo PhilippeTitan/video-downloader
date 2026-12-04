@@ -163,6 +163,24 @@ static NSString *const kSafariDesktopUA =
                                                    forMainFrameOnly:YES];
         [config.userContentController addUserScript:script];
     }
+    // Block YouTube app-opening redirects: override window.open and
+    // location.assign/href for youtube:// and similar custom schemes so the
+    // in-app browser never jumps out to the native YouTube app.
+    NSString *blockAppOpen =
+        @"(function(){if(window.__vdBlockAppOpen)return;window.__vdBlockAppOpen=true;"
+        @"var BAD=/^(youtube|vnd\\.youtube|itms-apps|intent):/i;"
+        @"var origOpen=window.open;"
+        @"window.open=function(u,t,n){if(typeof u==='string'&&BAD.test(u)){return null;}"
+        @"return origOpen.apply(window,arguments);};"
+        @"try{var d=Object.getOwnPropertyDescriptor(Location.prototype,'href');"
+        @"if(d&&d.set){Object.defineProperty(Location.prototype,'href',{"
+        @"set:function(v){if(typeof v==='string'&&BAD.test(v)){console.log('[vd] Blocked app redirect: '+v);return;}"
+        @"d.set.call(this,v);},get:d.get});}}catch(e){}"
+        @"})();";
+    WKUserScript *blockScript = [[WKUserScript alloc] initWithSource:blockAppOpen
+                                                       injectionTime:WKUserScriptInjectionTimeAtDocumentStart
+                                                    forMainFrameOnly:YES];
+    [config.userContentController addUserScript:blockScript];
     // Handler removed in dealloc per webview (cycle break).
     [config.userContentController addScriptMessageHandler:self name:kVDHandler];
     return config;
@@ -876,6 +894,40 @@ static UIColor *VDHexRGBA(unsigned hex, CGFloat a) {
     [self relayPageLoadState:@"error"
                          url:webView.URL.absoluteString
                      message:error.localizedDescription];
+}
+
+/** Block HTTP redirects that try to open the YouTube app (302 → youtube://
+ *  or itms-apps://). Without this, tapping a YouTube link can jump out of
+ *  the in-app browser into the native YouTube app. */
+- (void)webView:(WKWebView *)webView
+    decidePolicyForNavigationResponse:(WKNavigationResponse *)navigationResponse
+                    decisionHandler:(void (^)(WKNavigationResponsePolicy))decisionHandler {
+    // Allow non-HTTP responses (file://, about:blank, etc.)
+    if (![navigationResponse isKindOfClass:NSHTTPURLResponse.class]) {
+        decisionHandler(WKNavigationResponsePolicyAllow);
+        return;
+    }
+    NSHTTPURLResponse *http = (NSHTTPURLResponse *)navigationResponse.response;
+    NSInteger code = http.statusCode;
+    // Only inspect redirects (3xx) — the Location header carries the target
+    if (code >= 300 && code < 400) {
+        NSString *location = http.allHeaderFields[@"Location"] ?: http.allHeaderFields[@"location"];
+        if (location.length) {
+            NSString *lower = location.lowercaseString;
+            // YouTube app custom scheme, Apple app-store scheme, or YouTube's
+            // own app-redirector URL patterns
+            if ([lower hasPrefix:@"youtube://"] ||
+                [lower hasPrefix:@"vnd.youtube://"] ||
+                [lower hasPrefix:@"itms-apps://"] ||
+                [lower containsString:@"intent://"] ||
+                ([lower containsString:@"youtube.com"] && [lower containsString:@"app="])) {
+                NSLog(@"[vd] Blocked YouTube app redirect: %@", location);
+                decisionHandler(WKNavigationResponsePolicyCancel);
+                return;
+            }
+        }
+    }
+    decisionHandler(WKNavigationResponsePolicyAllow);
 }
 
 /** m.youtube.com serves the mobile site (sticky mini-player and all) no

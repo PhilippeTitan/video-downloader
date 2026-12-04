@@ -84,6 +84,8 @@ export interface NewDownloadRequest {
   thumbnailUrl?: string
   durationSec?: number
   private?: boolean
+  /** Override the file extension (e.g. 'm4a' for YouTube audio itags). */
+  ext?: string
 }
 
 export interface HealthResponse {
