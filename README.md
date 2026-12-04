@@ -5,9 +5,29 @@ A custom video downloader app for iPad, sideloaded from a Windows PC (no App Sto
 ## Status
 
 - [x] Project scaffold
-- [ ] App spec (TBD)
-- [ ] Build to `.ipa`
-- [ ] Sideload via Sideloadly
+- [x] App spec (`docs/discovery/v1-spec.md`)
+- [x] Build to `.ipa` (GitHub Actions — see below)
+- [x] Sideload via Sideloadly
+
+## Building the `.ipa`
+
+**This does not build locally. Do not install WSL or Theos** — that path was
+paused in discovery and superseded by CI. The full process, plus every gotcha
+encountered so far, lives in [`AGENTS.md`](AGENTS.md).
+
+The short version:
+
+```powershell
+git push origin main                                  # triggers the workflow
+gh run watch <RUN_ID> --exit-status --interval 15     # ~1–2 min
+gh run download <RUN_ID> -n VideoDownloader-ipa -D "tools\artifacts\verify\VideoDownloader-ipa"
+Copy-Item "tools\artifacts\verify\VideoDownloader-ipa\VideoDownloader.ipa" ".\VideoDownloader.ipa" -Force
+```
+
+Then drag `VideoDownloader.ipa` into Sideloadly. Details of what CI runs are in
+`tools/build.sh`; the workflow itself is `.github/workflows/build-ipa.yml`.
+
+For quick UI iteration without a rebuild, use the [Expo Go dev server](#dev-server-expo-go) instead.
 
 ## Tooling
 

@@ -94,7 +94,7 @@ No accounts · no cloud sync/storage · no Android / no iPhone-first · no deskt
 - **Monorepo:** `web/` (DeepSeek's project, moved) + `ios/` (Theos shell) + `tools/` (build scripts, ignored installers) (Q064).
 - **Freeze-and-restructure (Q100):** first post-approval commit moves the tree, adds `ios/` skeleton + `.gitignore` denylist (`*.ipa`, `*.p12`, `*.mobileprovision`, `tools/*.exe`) (Q071); DeepSeek gets updated paths in the handoff note.
 - **Branching:** main + short-lived `ios/*` branches only (Q073).
-- **Build:** scripted `tools/build.sh` — web build → copy `dist/` into bundle → `make package` → re-sign (Q061). Requires WSL Ubuntu + Theos (install paused by user; resumes post-approval).
+- **Build:** scripted `tools/build.sh` — web build → copy `dist/` into bundle → `make package` → re-sign (Q061). Runs **on the GitHub Actions macOS runner, not locally**: push to `main` → `.github/workflows/build-ipa.yml` → `gh run download <id> -n VideoDownloader-ipa`. The local WSL Ubuntu + Theos install was paused and **superseded by CI** — do not attempt it. See root `AGENTS.md`.
 - **Signing:** free Apple ID + Sideloadly, weekly cable re-sign (Q062/Q063). Semver tag every sideloaded build; Settings version reads the tag (Q065).
 - **Two-track release (Q080):** Track A = hot-fix JS/rules, live at next app launch, no sideload · Track B = native/shell/UI, via build.sh + (weekly or ad-hoc) re-sign.
 - **Maintenance:** user is maintainer; I prepare patches on request; pushes always via explicit user go (Q077). Weekly 30-second detection check folded into the re-sign ritual (Q067).
