@@ -789,7 +789,7 @@ static NSString *const kVDPlayerUA =
                 if ([json[@"videoDetails"] isKindOfClass:NSDictionary.class]) details = json[@"videoDetails"];
                 if ([json[@"streamingData"] isKindOfClass:NSDictionary.class]) streaming = json[@"streamingData"];
                 id ps = [json[@"playabilityStatus"] isKindOfClass:NSDictionary.class] ? json[@"playabilityStatus"][@"status"] : nil;
-                if ([ps isKindOfClassNSString.class]) statusStr = (NSString *)ps;
+                if ([ps isKindOfClass:[NSString class]]) statusStr = (NSString *)ps;
             }
         }
         [weakSelf sendAnalyzeResult:requestId
