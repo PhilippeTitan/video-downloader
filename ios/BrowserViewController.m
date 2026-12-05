@@ -983,13 +983,26 @@ static NSString *const kVDPlayerUA =
 /** Run every queued analysis through the extract page, once it is ready. */
 - (void)flushPendingAnalyze {
     if (!self.pendingAnalyze.count) return;
-    if (!self.extractReady || !self.extractWeb) return;
     NSDictionary *queued = [self.pendingAnalyze copy];
-    [self.pendingAnalyze removeAllObjects];
+    NSMutableDictionary *remaining = [NSMutableDictionary dictionary];
     [queued enumerateKeysAndObjectsUsingBlock:^(NSString *vid, NSString *reqId, BOOL *stop) {
         (void)stop;
-        [self runPageAnalysisInWebView:self.extractWeb videoId:vid requestId:reqId];
+        // Prefer the active browsing tab when it's already on this watch page —
+        // the page's own player has the resolved, session-valid streams.
+        WKWebView *active = [self activeTab];
+        NSString *activeUrl = active.URL.absoluteString ?: @"";
+        BOOL activeHasVideo = (vid.length > 0 && [activeUrl containsString:vid]);
+        if (activeHasVideo) {
+            [self runPageAnalysisInWebView:active videoId:vid requestId:reqId];
+            return;
+        }
+        if (self.extractReady && self.extractWeb) {
+            [self runPageAnalysisInWebView:self.extractWeb videoId:vid requestId:reqId];
+            return;
+        }
+        remaining[vid] = reqId;
     }];
+    self.pendingAnalyze = remaining;
 }
 
 /** Run any queued analysis whose page is now loaded and showing that video. */
@@ -1012,12 +1025,15 @@ static NSString *const kVDPlayerUA =
             strongSelf.analyzeRetryActive = NO;
             return;
         }
-        if (tick >= 9) {
+        // Keep retrying longer; the active watch tab may become ready later.
+        // The native fallback is last resort (often LOGIN_REQUIRED).
+        if (tick >= 25) {
             strongSelf.analyzeRetryActive = NO;
             NSDictionary *left = [strongSelf.pendingAnalyze copy];
             [strongSelf.pendingAnalyze removeAllObjects];
             [left enumerateKeysAndObjectsUsingBlock:^(NSString *vid, NSString *reqId, BOOL *stop) {
                 (void)stop;
+                [strongSelf localPushLog:[NSString stringWithFormat:@"analyze: retries exhausted for %@, falling back to native", vid]];
                 [strongSelf analyzeWithNativeRequest:vid requestId:reqId];
             }];
             return;
@@ -1036,31 +1052,34 @@ static NSString *const kVDPlayerUA =
         return;
     }
     NSString *script =
-        @"const res = await fetch('https://www.youtube.com/youtubei/v1/player?prettyPrint=false', {"
-         "  method: 'POST',"
-         "  credentials: 'include',"
-         "  headers: {"
-         "    'Content-Type': 'application/json',"
-         "    'X-Youtube-Client-Name': '28',"
-         "    'X-Youtube-Client-Version': '1.60.19'"
-         "  },"
-         "  body: JSON.stringify({"
-         "    context: { client: { clientName: 'ANDROID_VR', clientVersion: '1.60.19',"
-         "                         androidSdkVersion: 34, hl: 'en', gl: 'US' } },"
-         "    videoId: videoId,"
-         "    contentCheckOk: true,"
-         "    racyCheckOk: true"
-         "  })"
-         "});"
-         "if (!res.ok) return JSON.stringify({ http: res.status });"
-         "const j = await res.json();"
-         "const ps = j.playabilityStatus || {};"
-         "return JSON.stringify({"
-         "  status: ps.status || null,"
-         "  reason: ps.reason || null,"
-         "  videoDetails: j.videoDetails || null,"
-         "  streamingData: j.streamingData || null"
-         "});";
+        @"return await (async function(){"
+         "  function pick(pr, via){"
+         "    if(!pr || !pr.streamingData) return null;"
+         "    var sd = pr.streamingData;"
+         "    var fmts = (sd.formats||[]).concat(sd.adaptiveFormats||[]);"
+         "    if(!fmts.length) return null;"
+         "    var ps = pr.playabilityStatus || {};"
+         "    return JSON.stringify({ status: ps.status || 'OK', videoDetails: pr.videoDetails || null, streamingData: sd, via: via });"
+         "  }"
+         "  for (var i=0;i<20;i++){"
+         "    try { var p=document.getElementById('movie_player'); if(p && typeof p.getPlayerResponse==='function'){ var r=pick(p.getPlayerResponse(),'player'); if(r) return r; } } catch(e) {}"
+         "    try { var r2=pick(window.ytInitialPlayerResponse,'initial'); if(r2) return r2; } catch(e) {}"
+         "    await new Promise(function(res){ setTimeout(res, 500); });"
+         "  }"
+         "  try {"
+         "    const res = await fetch('https://www.youtube.com/youtubei/v1/player?prettyPrint=false', {"
+         "      method: 'POST', credentials: 'include',"
+         "      headers: { 'Content-Type': 'application/json' },"
+         "      body: JSON.stringify({ context: { client: { clientName: 'WEB', clientVersion: '2.20240101', hl: 'en', gl: 'US' } }, videoId: videoId, contentCheckOk: true, racyCheckOk: true })"
+         "    });"
+         "    if (!res.ok) return JSON.stringify({ http: res.status, via: 'web' });"
+         "    const j = await res.json();"
+         "    const ps = j.playabilityStatus || {};"
+         "    return JSON.stringify({ status: ps.status || null, reason: ps.reason || null, videoDetails: j.videoDetails || null, streamingData: j.streamingData || null, via: 'web' });"
+         "  } catch(e) {"
+         "    return JSON.stringify({ err: String(e), via: 'web' });"
+         "  }"
+         "})();";
     __weak typeof(self) weakSelf = self;
     [web callAsyncJavaScript:script
                    arguments:@{ @"videoId": videoId }
