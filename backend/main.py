@@ -12,6 +12,14 @@ app = FastAPI()
 TMP = Path(os.environ.get("TMPDIR", "/tmp")) / "vd"
 TMP.mkdir(parents=True, exist_ok=True)
 
+YTDLP_BASE = [
+    "yt-dlp",
+    "--no-playlist",
+    "--no-warnings",
+    "--js-runtimes", "deno:/usr/local/bin/deno",
+    "--extractor-args", "youtube:player_client=mweb,web_safari,ios;player_skip=webpage,configs",
+]
+
 
 @app.get("/health")
 def health():
@@ -21,12 +29,8 @@ def health():
 @app.get("/info")
 def info(url: str = Query(...)):
     try:
-        cmd = [
-            "yt-dlp",
-            "--no-playlist",
+        cmd = YTDLP_BASE + [
             "--dump-single-json",
-            "--no-warnings",
-            "--js-runtimes", "deno:/usr/local/bin/deno",
             url,
         ]
         p = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
@@ -69,11 +73,7 @@ def download(url: str = Query(...), format: str = Query("best[ext=mp4]/best")):
     # Download+merge on server then return file. Simple and reliable for iPad client.
     out_id = uuid.uuid4().hex[:12]
     out_tpl = str(TMP / f"{out_id}.%(ext)s")
-    cmd = [
-        "yt-dlp",
-        "--no-playlist",
-        "--no-warnings",
-        "--js-runtimes", "deno:/usr/local/bin/deno",
+    cmd = YTDLP_BASE + [
         "-f", format,
         "--merge-output-format", "mp4",
         "-o", out_tpl,
@@ -81,11 +81,11 @@ def download(url: str = Query(...), format: str = Query("best[ext=mp4]/best")):
     ]
     p = subprocess.run(cmd, capture_output=True, text=True, timeout=300)
     if p.returncode != 0:
-        raise HTTPException(status_code=502, detail=(p.stderr or p.stdout)[-4000:])
+        return JSONResponse({"ok": False, "error": (p.stderr or p.stdout)[-4000:]}, status_code=502)
     # find output file
     files = list(TMP.glob(f"{out_id}.*"))
     if not files:
-        raise HTTPException(status_code=500, detail="no output file")
+        return JSONResponse({"ok": False, "error": "no output file"}, status_code=500)
     f = max(files, key=lambda x: x.stat().st_size)
     name = f.name
     return FileResponse(str(f), media_type="application/octet-stream", filename=name)
