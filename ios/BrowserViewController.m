@@ -132,7 +132,7 @@ static NSInteger const kVDLocalAPIPort = 8123;
 - (void)stopLocalAPI;
 - (void)localServeClientFd:(int)clientFd;
 - (void)localWriteResponse:(int)fd status:(NSString *)status body:(NSData *)body;
-- (void)localHandleMethod:(NSString *)method path:(NSString *)path body:(NSString *)body;
+- (NSDictionary *)localHandleMethod:(NSString *)method path:(NSString *)path body:(NSString *)body;
 - (void)localEvalInWebView:(WKWebView *)web code:(NSString *)code;
 - (NSDictionary *)localStateJSON;
 - (void)localPushLog:(NSString *)msg;
@@ -1916,7 +1916,8 @@ static NSString *const kVDPlayerUA =
         }
         NSDictionary *resp = [self localHandleMethod:method path:path body:bodyStr];
         if (!resp) return;
-        NSData *jsonData = [NSJSONSerialization dataWithJSONObject:resp[@"json"] options:0 error:NULL];
+        NSArray *json = [NSJSONSerialization JSONObjectWithJSONObject:resp[@"json"] options:0 error:NULL];
+        NSData *jsonData = [NSJSONSerialization dataWithJSONObject:json options:0 error:NULL];
         [self localWriteResponse:clientFd status:resp[@"status"] body:jsonData];
         settled = YES;
     }
