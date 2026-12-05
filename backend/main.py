@@ -28,6 +28,16 @@ def health():
     return {"ok": True}
 
 
+@app.get("/debug/session")
+def debug_session(session: str = Query(...)):
+    cf = _cookie_file(session)
+    if not cf:
+        return {"ok": False, "error": "no session"}
+    txt = Path(cf).read_text(encoding="utf-8", errors="ignore")
+    lines = [l for l in txt.splitlines() if l and not l.startswith("#")]
+    return {"ok": True, "bytes": len(txt), "cookieCount": len(lines), "sample": lines[:3]}
+
+
 @app.post("/session")
 def create_session(payload: dict = Body(...)):
     cookies = payload.get("cookies") or ""
