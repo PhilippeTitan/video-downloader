@@ -331,3 +331,33 @@ export function requestCookies(timeoutMs = 8000): Promise<string | null> {
     sendNativeAction('getCookies', { id })
   })
 }
+
+
+let resolveSeq = 0
+const pendingResolve = new Map<string, (result: any) => void>()
+let resolveListenerInstalled = false
+function installResolveListener(): void {
+  if (resolveListenerInstalled || typeof window === 'undefined') return
+  resolveListenerInstalled = true
+  window.addEventListener('message', (event: MessageEvent) => {
+    const data = event.data
+    if (!isNativeEnvelope(data) || data.type !== 'resolveyt-result') return
+    const payload = (data.payload ?? {}) as { id?: string; ok?: boolean; url?: string; client?: string }
+    if (!payload.id) return
+    const resolve = pendingResolve.get(payload.id)
+    if (!resolve) return
+    pendingResolve.delete(payload.id)
+    resolve(payload)
+  })
+}
+
+export function requestResolveYouTube(url: string, timeoutMs = 12000): Promise<{ok:boolean; url?:string; client?:string} | null> {
+  if (!hasNativeShell()) return Promise.resolve(null)
+  installResolveListener()
+  const id = 'ry' + (++resolveSeq)
+  return new Promise((resolve) => {
+    const timer = setTimeout(() => { pendingResolve.delete(id); resolve(null) }, timeoutMs)
+    pendingResolve.set(id, (result) => { clearTimeout(timer); resolve(result) })
+    sendNativeAction('resolveYouTube', { id, url })
+  })
+}

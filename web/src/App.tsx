@@ -1,5 +1,5 @@
 import React from 'react'
-import { hasNativeShell, requestGoBack, requestGoForward, requestBrowserPane, requestReload, onNavState, requestNavigation, requestSyncTabs, debugLog, sendNativeAction, requestAnalysis, requestCookies } from './bridge'
+import { hasNativeShell, requestGoBack, requestGoForward, requestBrowserPane, requestReload, onNavState, requestNavigation, requestSyncTabs, debugLog, sendNativeAction, requestAnalysis, requestCookies, requestResolveYouTube } from './bridge'
 import type { BrowserPaneRect } from './bridge'
 import { LocalEngine } from './api'
 import type { ApiClient } from './api'
@@ -1846,33 +1846,48 @@ export default class App extends React.Component<{}, AppState> {
     // URL, so use it. `/api/stream-url` cannot work on device (no HTTP server
     // in the .ipa) and `video.url` is only the watch page — handing that to
     // the shell downloads HTML, not media.
-    // YouTube: download via our Render extractor backend (handles n/PO/SABR/mux).
+    // YouTube: try on-device direct resolve (ANDROID_VR/TVHTML5) first, then fall back to Render backend.
     // Non-YouTube direct URLs still use the resolved stream URL.
     let streamUrl = f.url || ''
     let streamExt = f.ext || ''
     const isYouTube = !!(video?.url && (video.url.includes('youtube.com') || video.url.includes('youtu.be')))
     if (isYouTube) {
-      const backend = 'https://video-downloader-extractor.onrender.com'
-      const h = ((f as any).height as number) || 0
-      let fmt = 'best[ext=mp4]/best'
-      if (isAudio) fmt = 'bestaudio[ext=m4a]/bestaudio/best'
-      else if (h >= 1080) fmt = 'bestvideo[height<=1080][ext=mp4]+bestaudio[ext=m4a]/best[height<=1080][ext=mp4]/best'
-      else if (h >= 720) fmt = 'bestvideo[height<=720][ext=mp4]+bestaudio[ext=m4a]/best[height<=720][ext=mp4]/best'
-      else if (h >= 480) fmt = 'bestvideo[height<=480][ext=mp4]+bestaudio[ext=m4a]/best[height<=480][ext=mp4]/best'
-      else if (h > 0) fmt = 'bestvideo[height<=' + h + '][ext=mp4]+bestaudio[ext=m4a]/best[height<=' + h + '][ext=mp4]/best'
-      let sessionParam = ''
+      let directOk = false
       try {
-        const cookies = await requestCookies(8000)
-        if (cookies && cookies.length > 20) {
-          const resp = await fetch(backend + '/session', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ cookies }) })
-          if (resp.ok) {
-            const j = await resp.json()
-            if (j && j.sessionId) sessionParam = '&session=' + encodeURIComponent(j.sessionId)
-          }
+        const r = await requestResolveYouTube(video!.url, 12000)
+        if (r && r.ok && r.url && r.url.startsWith('http')) {
+          streamUrl = r.url
+          streamExt = f.ext || 'mp4'
+          directOk = true
+          debugLog('download: resolved direct via ' + (r.client || 'native'))
+        } else {
+          debugLog('download: direct resolve failed, falling back to backend')
         }
-      } catch (e) { debugLog('download: cookie session failed ' + String(e)) }
-      streamUrl = backend + '/download?url=' + encodeURIComponent(video!.url) + '&format=' + encodeURIComponent(fmt) + sessionParam
-      streamExt = isAudio ? 'm4a' : 'mp4'
+      } catch (e) { debugLog('download: direct resolve error ' + String(e)) }
+
+      if (!directOk) {
+        const backend = 'https://video-downloader-extractor.onrender.com'
+        const h = ((f as any).height as number) || 0
+        let fmt = 'best[ext=mp4]/best'
+        if (isAudio) fmt = 'bestaudio[ext=m4a]/bestaudio/best'
+        else if (h >= 1080) fmt = 'bestvideo[height<=1080][ext=mp4]+bestaudio[ext=m4a]/best[height<=1080][ext=mp4]/best'
+        else if (h >= 720) fmt = 'bestvideo[height<=720][ext=mp4]+bestaudio[ext=m4a]/best[height<=720][ext=mp4]/best'
+        else if (h >= 480) fmt = 'bestvideo[height<=480][ext=mp4]+bestaudio[ext=m4a]/best[height<=480][ext=mp4]/best'
+        else if (h > 0) fmt = 'bestvideo[height<=' + h + '][ext=mp4]+bestaudio[ext=m4a]/best[height<=' + h + '][ext=mp4]/best'
+        let sessionParam = ''
+        try {
+          const cookies = await requestCookies(8000)
+          if (cookies && cookies.length > 20) {
+            const resp = await fetch(backend + '/session', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ cookies }) })
+            if (resp.ok) {
+              const j = await resp.json()
+              if (j && j.sessionId) sessionParam = '&session=' + encodeURIComponent(j.sessionId)
+            }
+          }
+        } catch (e) { debugLog('download: cookie session failed ' + String(e)) }
+        streamUrl = backend + '/download?url=' + encodeURIComponent(video!.url) + '&format=' + encodeURIComponent(fmt) + sessionParam
+        streamExt = isAudio ? 'm4a' : 'mp4'
+      }
     } else if (!streamUrl && video?.url) {
       // Last resort for non-YT: re-resolve through the shell.
       const player = await requestAnalysis(video.url)

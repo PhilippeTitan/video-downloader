@@ -2233,6 +2233,79 @@ static NSString *const kVDPlayerUA =
 }
 
 
+
+#pragma mark - YouTube direct resolve (ANDROID_VR/TVHTML5)
+
+- (void)resolveYouTubeURL:(NSString *)urlStr requestId:(NSString *)requestId {
+    if (!requestId.length) return;
+    NSString *videoId = [self videoIDFromURLString:urlStr];
+    if (!videoId.length) {
+        [self sendToChrome:@{ @"source": @"vd-native", @"type": @"resolveyt-result", @"payload": @{ @"id": requestId, @"ok": @NO } }];
+        return;
+    }
+    NSArray *clients = @[
+        @{ @"name": @"ANDROID_VR", @"version": @"1.60.19", @"xname": @"28", @"ua": @"com.google.android.apps.youtube.vr.oculus/1.60.19 (Linux; U; Android 12L; Quest 3 Build/SQ3A.220605.009.A1) gzip", @"extra": @{ @"androidSdkVersion": @34 } },
+        @{ @"name": @"TVHTML5_SIMPLY_EMBEDDED_PLAYER", @"version": @"2.0", @"xname": @"85", @"ua": @"Mozilla/5.0", @"extra": @{} }
+    ];
+    __block NSInteger pending = (NSInteger)clients.count;
+    __block BOOL done = NO;
+    __weak typeof(self) weakSelf = self;
+    for (NSDictionary *c in clients) {
+        NSMutableDictionary *client = [@{ @"clientName": c[@"name"], @"clientVersion": c[@"version"], @"hl": @"en", @"gl": @"US" } mutableCopy];
+        [client addEntriesFromDictionary:c[@"extra"]];
+        NSDictionary *body = @{ @"context": @{ @"client": client }, @"videoId": videoId, @"contentCheckOk": @YES, @"racyCheckOk": @YES, @"contentPlaybackContext": @{ @"html5Preference": @"HTML5_PREF_WANTS" } };
+        NSData *postData = [NSJSONSerialization dataWithJSONObject:body options:0 error:nil];
+        if (!postData) { pending--; continue; }
+        NSMutableURLRequest *req = [NSMutableURLRequest requestWithURL:[NSURL URLWithString:kVDPlayerEndpoint]];
+        req.HTTPMethod = @"POST"; req.HTTPBody = postData;
+        [req setValue:@"application/json" forHTTPHeaderField:@"Content-Type"];
+        [req setValue:c[@"ua"] forHTTPHeaderField:@"User-Agent"];
+        [req setValue:c[@"xname"] forHTTPHeaderField:@"X-Youtube-Client-Name"];
+        [req setValue:c[@"version"] forHTTPHeaderField:@"X-Youtube-Client-Version"];
+        [req setValue:@"https://www.youtube.com" forHTTPHeaderField:@"Origin"];
+        [req setValue:[NSString stringWithFormat:@"https://www.youtube.com/watch?v=%@", videoId] forHTTPHeaderField:@"Referer"];
+        [req setTimeoutInterval:20];
+        NSURLSessionDataTask *task = [NSURLSession.sharedSession dataTaskWithRequest:req completionHandler:^(NSData *data, NSURLResponse *resp, NSError *err) {
+            __strong typeof(self) self2 = weakSelf;
+            if (!self2) return;
+            NSString *found = nil;
+            NSString *status = nil;
+            if (!done && data && !err) {
+                NSDictionary *json = [NSJSONSerialization JSONObjectWithData:data options:0 error:NULL];
+                if ([json isKindOfClass:NSDictionary.class]) {
+                    id ps = [json[@"playabilityStatus"] isKindOfClass:NSDictionary.class] ? json[@"playabilityStatus"][@"status"] : nil;
+                    if ([ps isKindOfClass:NSString.class]) status = ps;
+                    NSDictionary *sd = [json[@"streamingData"] isKindOfClass:NSDictionary.class] ? json[@"streamingData"] : nil;
+                    NSArray *fmts = [sd[@"formats"] isKindOfClass:NSArray.class] ? sd[@"formats"] : @[];
+                    NSArray *af = [sd[@"adaptiveFormats"] isKindOfClass:NSArray.class] ? sd[@"adaptiveFormats"] : @[];
+                    for (NSDictionary *f in [fmts arrayByAddingObjectsFromArray:af]) {
+                        if (![f isKindOfClass:NSDictionary.class]) continue;
+                        NSString *u = [f[@"url"] isKindOfClass:NSString.class] ? f[@"url"] : nil;
+                        NSString *cipher = ([f[@"signatureCipher"] isKindOfClass:NSString.class] ? f[@"signatureCipher"] : ([f[@"cipher"] isKindOfClass:NSString.class] ? f[@"cipher"] : nil));
+                        if (u.length && !cipher.length && [u hasPrefix:@"http"]) { found = u; break; }
+                    }
+                }
+            }
+            dispatch_async(dispatch_get_main_queue(), ^{
+                if (done) return;
+                if (found.length) {
+                    done = YES;
+                    [self2 localPushLog:[NSString stringWithFormat:@"resolveYT: ok client=%@ status=%@", c[@"name"], status ?: @"(nil)"]];
+                    [self2 sendToChrome:@{ @"source": @"vd-native", @"type": @"resolveyt-result", @"payload": @{ @"id": requestId, @"ok": @YES, @"url": found, @"client": c[@"name"] } }];
+                    return;
+                }
+                pending--;
+                [self2 localPushLog:[NSString stringWithFormat:@"resolveYT: miss client=%@ status=%@", c[@"name"], status ?: (err ? err.localizedDescription : @"(nil)")]];
+                if (pending <= 0 && !done) {
+                    done = YES;
+                    [self2 sendToChrome:@{ @"source": @"vd-native", @"type": @"resolveyt-result", @"payload": @{ @"id": requestId, @"ok": @NO } }];
+                }
+            });
+        }];
+        [task resume];
+    }
+}
+
 #pragma mark - Cookies export (for backend yt-dlp)
 
 - (void)exportCookiesForRequest:(NSString *)requestId {
@@ -2698,6 +2771,13 @@ static NSString *const kVDPlayerUA =
     if ([type isEqualToString:@"getCookies"]) {
         NSString *reqId = [payload[@"id"] isKindOfClass:NSString.class] ? payload[@"id"] : nil;
         [self exportCookiesForRequest:reqId];
+        return;
+    }
+
+    if ([type isEqualToString:@"resolveYouTube"]) {
+        NSString *reqId = [payload[@"id"] isKindOfClass:NSString.class] ? payload[@"id"] : nil;
+        NSString *urlStr = [payload[@"url"] isKindOfClass:NSString.class] ? payload[@"url"] : nil;
+        [self resolveYouTubeURL:urlStr requestId:reqId];
         return;
     }
 
