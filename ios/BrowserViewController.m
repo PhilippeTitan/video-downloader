@@ -2238,7 +2238,7 @@ static NSString *const kVDPlayerUA =
 
 - (void)resolveYouTubeURL:(NSString *)urlStr requestId:(NSString *)requestId {
     if (!requestId.length) return;
-    NSString *videoId = [self videoIDFromURLString:urlStr];
+    NSString *videoId = VDVideoIdFromURL(urlStr);
     if (!videoId.length) {
         [self sendToChrome:@{ @"source": @"vd-native", @"type": @"resolveyt-result", @"payload": @{ @"id": requestId, @"ok": @NO } }];
         return;
