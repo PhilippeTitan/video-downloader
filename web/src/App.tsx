@@ -36,6 +36,8 @@ interface JobItem {
   fmtLabel: string
   pct: number
   speedBps?: number
+  receivedBytes?: number
+  totalBytes?: number
   status: 'downloading' | 'done' | 'paused' | 'failed'
   src?: string
   audio?: boolean
@@ -1007,20 +1009,19 @@ export default class App extends React.Component<{}, AppState> {
           this.setState((prev) => {
             const updatedJobs = prev.jobs.map((j) => {
               if (j.id !== id) return j
-              if (status === 'complete') return { ...j, pct: 100, status: 'done' as const }
+              if (status === 'complete') return { ...j, pct: 100, status: 'done' as const, receivedBytes: receivedBytes ?? j.receivedBytes, totalBytes: totalBytes ?? j.totalBytes }
               if (status === 'error') return { ...j, status: 'failed' as const }
               const pct = totalBytes ? Math.min(100, Math.round((receivedBytes / totalBytes) * 100)) : j.pct
-              return { ...j, pct }
+              return { ...j, pct, receivedBytes: receivedBytes ?? j.receivedBytes, totalBytes: totalBytes ?? j.totalBytes }
             })
 
             // When a native download completes, add it to the Library
             const completedJob = updatedJobs.find((j) => j.id === id && status === 'complete')
             const wasAlreadyDone = prev.jobs.find((j) => j.id === id)?.status === 'done'
             if (completedJob && !wasAlreadyDone) {
-              const isFmt1080 = completedJob.fmtLabel.includes('1080')
-              const isFmt480 = completedJob.fmtLabel.includes('480')
-              const sizeStr = completedJob.audio ? '9.4 MB' : isFmt1080 ? '185 MB' : isFmt480 ? '39 MB' : '84 MB'
-              const mbNum = completedJob.audio ? 9 : isFmt1080 ? 185 : isFmt480 ? 39 : 84
+              const doneBytes = (totalBytes || receivedBytes || (completedJob as any).totalBytes || (completedJob as any).receivedBytes || 0) as number
+              const mbNum = doneBytes > 0 ? Math.max(1, Math.round(doneBytes / (1024 * 1024))) : 0
+              const sizeStr = mbNum > 0 ? (mbNum >= 1024 ? (mbNum / 1024).toFixed(1) + ' GB' : mbNum + ' MB') : 'Size unknown'
               const newLibItem: LibItem = {
                 id: `lib-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
                 title: completedJob.title,
