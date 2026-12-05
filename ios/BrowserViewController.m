@@ -1785,6 +1785,7 @@ static NSString *const kVDPlayerUA =
     self.lastTickAt[jobId] = nil;
     self.lastTickBytes[jobId] = nil;
     self.lastSpeed[jobId] = nil;
+    [self localPushLog:[NSString stringWithFormat:@"dl: task started id=%@ ext=%@ hasResume=%@", jobId, useExt, resumeData.length ? @"YES" : @"NO"]];
     [task resume];
 }
 
@@ -1950,7 +1951,14 @@ static NSString *const kVDPlayerUA =
     if ([NSFileManager.defaultManager fileExistsAtPath:destPath]) {
         [NSFileManager.defaultManager removeItemAtPath:destPath error:NULL];
     }
-    [NSFileManager.defaultManager moveItemAtURL:location toURL:[NSURL fileURLWithPath:destPath] error:NULL];
+    NSError *moveErr = nil;
+    [NSFileManager.defaultManager moveItemAtURL:location toURL:[NSURL fileURLWithPath:destPath] error:&moveErr];
+    unsigned long long fileSize = 0;
+    if (!moveErr) {
+        NSDictionary *attrs = [NSFileManager.defaultManager attributesOfItemAtPath:destPath error:nil];
+        fileSize = [attrs fileSize];
+    }
+    [self localPushLog:[NSString stringWithFormat:@"dl: complete id=%@ bytes=%llu file=%@ err=%@", jobId, fileSize, filename, moveErr.localizedDescription ?: @"none"]];
 
     [self clearJobTracking:jobId];
 
@@ -1961,6 +1969,8 @@ static NSString *const kVDPlayerUA =
             @"id": jobId,
             @"status": @"complete",
             @"filePath": destPath,
+            @"receivedBytes": @(fileSize),
+            @"totalBytes": @(fileSize),
         }
     }];
     // Refresh free space + file-presence sweep right after a save (D018, D038).
@@ -1973,6 +1983,7 @@ static NSString *const kVDPlayerUA =
     // User-initiated cancel already reported its own state (or is a pause).
     if ([error.domain isEqualToString:NSURLErrorDomain] && error.code == NSURLErrorCancelled) return;
     if (self.pausedJobs[jobId]) return;
+    [self localPushLog:[NSString stringWithFormat:@"dl: error id=%@ code=%ld err=%@ url=%@", jobId, (long)error.code, error.localizedDescription ?: @"unknown", [self.jobMetaMap[jobId][@"url"] ?: @"" substringToIndex:MIN((NSUInteger)80, ((NSString *)(self.jobMetaMap[jobId][@"url"] ?: @"")).length)]]];
 
     // Keep resume data so the next retry continues from this byte offset (D006).
     NSData *resumeData = error.userInfo[NSURLSessionDownloadTaskResumeData];
@@ -2482,6 +2493,8 @@ static NSString *const kVDPlayerUA =
         NSNumber *index = [payload[@"index"] isKindOfClass:NSNumber.class] ? payload[@"index"] : nil;
         if (index) [self selectTabAtIndex:index.integerValue];
     } else if ([type isEqualToString:@"startDownload"]) {
+        NSString *u = [payload[@"url"] isKindOfClass:NSString.class] ? payload[@"url"] : @"";
+        [self localPushLog:[NSString stringWithFormat:@"dl: start id=%@ ext=%@ url=%@", payload[@"id"] ?: @"?", payload[@"ext"] ?: @"?", [u substringToIndex:MIN((NSUInteger)120, u.length)]]];
         [self startNativeDownloadWithID:payload[@"id"] urlString:payload[@"url"] title:payload[@"title"] ext:payload[@"ext"]];
     } else if ([type isEqualToString:@"pauseDownload"]) {
         [self pauseNativeDownloadWithID:payload[@"id"]];

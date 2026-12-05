@@ -1502,11 +1502,9 @@ export default class App extends React.Component<{}, AppState> {
         const nextPct = Math.min(100, j.pct + 10)
         if (nextPct >= 100) {
           const finishedJob: JobItem = { ...j, pct: 100, status: 'done' }
-          // Add to Library with real metadata
-          const isFmt1080 = j.fmtLabel.includes('1080')
-          const isFmt480 = j.fmtLabel.includes('480')
-          const sizeStr = j.audio ? '9.4 MB' : isFmt1080 ? '185 MB' : isFmt480 ? '39 MB' : '84 MB'
-          const mbNum = j.audio ? 9 : isFmt1080 ? 185 : isFmt480 ? 39 : 84
+          // Add to Library (dev simulation only — native shell uses real progress)
+          const sizeStr = 'Unknown size'
+          const mbNum = 0
           const durSec = this.state.detectedVideo?.durationSec || 0
           const minutes = Math.floor(durSec / 60)
           const seconds = String(durSec % 60).padStart(2, '0')
@@ -1861,6 +1859,7 @@ export default class App extends React.Component<{}, AppState> {
     }
 
     if (!streamUrl) {
+      debugLog(`download: no stream URL for fmt=${f.id} url=${video?.url || ''}`)
       // Never hand an empty URL to the shell: NSURL URLWithString:@"" is nil,
       // the job silently never starts, and the user sees a stuck spinner with
       // no explanation. Surface it as a failed job instead.
@@ -1879,6 +1878,7 @@ export default class App extends React.Component<{}, AppState> {
 
     // Create the download job via the engine — this sends startDownload to
     // the native shell and persists to localStorage.
+    debugLog(`download: start fmt=${f.id} ext=${streamExt || f.ext || ''} url=${streamUrl.slice(0, 120)}`)
     const job = await this.engine.createDownload({
       url: streamUrl,
       formatId: f.id,
@@ -1974,7 +1974,7 @@ export default class App extends React.Component<{}, AppState> {
             : 'Downloading · ' + j.fmtLabel
         const meta = isPaused
           ? 'Paused · tap resume to continue'
-          : `${j.pct}% · ${j.audio ? '2.4 MB/s' : '5.8 MB/s'}`
+          : (j.totalBytes ? `${j.pct}% · ${((j.receivedBytes || 0) / 1024 / 1024).toFixed(1)} / ${(j.totalBytes / 1024 / 1024).toFixed(1)} MB` : `${j.pct}%`)
 
         return dlMk({
           title: j.title,
@@ -3956,7 +3956,7 @@ export default class App extends React.Component<{}, AppState> {
                           </div>
                           <div style={{ fontSize: 32, fontWeight: 700 }}>Downloads</div>
                           <div style={{ fontSize: 16, color: '#9aa3b2' }}>
-                            {dlActive} active · {dlActive ? '5.8 MB/s' : 'idle'}
+                            {dlActive} active{dlActive ? '' : ' · idle'}
                           </div>
                         </div>
 
