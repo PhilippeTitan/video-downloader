@@ -1,4 +1,4 @@
-#import "BrowserViewController.h"
+﻿#import "BrowserViewController.h"
 #import "AppDelegate.h"
 #import <QuartzCore/QuartzCore.h>
 #import <sys/socket.h>
@@ -14,7 +14,7 @@ static const NSInteger kMaxTabs = 10;          // Q016
 static NSString *const kJobMetaDefaultsKey = @"vd.jobmeta";   // Stage E: job title/ext/url across relaunch
 static NSString *const kBackgroundSessionID = @"com.maurinex.videodownloader.bg";
 // Real iPad Safari identifies as desktop Mac Safari (iPadOS desktop-class
-// browsing) — YouTube then serves the desktop layout without the sticky
+// browsing) â€” YouTube then serves the desktop layout without the sticky
 // mini-player. Matches the Expo shell's SAFARI_UA.
 static NSString *const kSafariDesktopUA =
     @"Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 "
@@ -30,7 +30,7 @@ static NSInteger const kVDLocalAPIPort = 8123;
 // live page (and its playback) alive across switches.
 @property (nonatomic, strong) NSMutableDictionary<NSString *, WKWebView *> *tabViewsById;
 // Page-context analysis: the innertube POST must run INSIDE the loaded
-// YouTube page so it carries that page's session (see runPageAnalysis…).
+// YouTube page so it carries that page's session (see runPageAnalysisâ€¦).
 // videoId -> requestId for requests that arrive before the page is ready.
 @property (nonatomic, strong) NSMutableDictionary<NSString *, NSString *> *pendingAnalyze;
 @property (nonatomic, assign) BOOL analyzeRetryActive;
@@ -53,14 +53,14 @@ static NSInteger const kVDLocalAPIPort = 8123;
 @property (nonatomic, strong) NSMutableDictionary<NSString *, NSURLSessionDownloadTask *> *jobTaskMap;
 // Stage E: per-job metadata (title, ext, url, resumeData) kept across relaunches.
 @property (nonatomic, strong) NSMutableDictionary<NSString *, NSDictionary *> *jobMetaMap;
-// Jobs the UI asked to pause — progress events are suppressed for these.
+// Jobs the UI asked to pause â€” progress events are suppressed for these.
 @property (nonatomic, strong) NSMutableDictionary<NSString *, NSNumber *> *pausedJobs;
 // Speed estimation (EMA) per job.
 @property (nonatomic, strong) NSMutableDictionary<NSString *, NSNumber *> *lastTickAt;
 @property (nonatomic, strong) NSMutableDictionary<NSString *, NSNumber *> *lastTickBytes;
 @property (nonatomic, strong) NSMutableDictionary<NSString *, NSNumber *> *lastSpeed;
 @property (nonatomic, strong) NSMutableSet<NSString *> *hlsCancelled;
-// Framed browsing pane helpers — implemented below, called from the tab code.
+// Framed browsing pane helpers â€” implemented below, called from the tab code.
 - (void)resetPaneForWebView:(WKWebView *)web;
 - (void)applyBrowserPane:(NSDictionary *)payload;
 - (void)setPaneVisible:(BOOL)visible onView:(UIView *)view animated:(BOOL)animated;
@@ -261,7 +261,7 @@ static NSInteger const kVDLocalAPIPort = 8123;
         @"if(d&&d.set){Object.defineProperty(Location.prototype,'href',{"
         @"set:function(v){if(typeof v==='string'&&BAD.test(v)){console.log('[vd] Blocked app redirect: '+v);return;}"
         @"d.set.call(this,v);},get:d.get});}}catch(e){}"
-        // location.replace()/assign() are separate methods, NOT the href setter —
+        // location.replace()/assign() are separate methods, NOT the href setter â€”
         // overriding href alone leaves them wide open to youtube:// handoffs.
         @"try{var lr=Location.prototype.replace,la=Location.prototype.assign;"
         @"if(typeof lr==='function'){Location.prototype.replace=function(u){"
@@ -295,7 +295,7 @@ static NSInteger const kVDLocalAPIPort = 8123;
     WKWebViewConfiguration *config = [WKWebViewConfiguration new];
     [config.userContentController addScriptMessageHandler:self name:kVDHandler];
 
-    // Full-screen chrome OVER the browsing webview (S001 / v1-spec §1:
+    // Full-screen chrome OVER the browsing webview (S001 / v1-spec Â§1:
     // "browsing WKWebView sits under transparent native chrome"). The page
     // area clears itself via body.is-browsing when a search session runs.
     self.chrome = [[ChromeWebView alloc] initWithFrame:self.view.bounds configuration:config];
@@ -484,7 +484,7 @@ static UIColor *VDHexRGBA(unsigned hex, CGFloat a) {
     [self.rail addSubview:self.railLibBtn];
     [self.view addSubview:self.rail];
 
-    // `>` restore handle — visible (and tappable) only while the rail is tucked.
+    // `>` restore handle â€” visible (and tappable) only while the rail is tucked.
     self.railHandle = [[UIView alloc] initWithFrame:CGRectZero];
     self.railHandle.backgroundColor = VDHexRGBA(0x161822, 0.82);
     self.railHandle.layer.cornerRadius = 16;
@@ -507,7 +507,7 @@ static UIColor *VDHexRGBA(unsigned hex, CGFloat a) {
     [self.railHandle addGestureRecognizer:handleTap];
     [self.view addSubview:self.railHandle];
 
-    // Magnet FAB — 70x70 card, draggable vertically, X snaps back to the edge.
+    // Magnet FAB â€” 70x70 card, draggable vertically, X snaps back to the edge.
     self.fab = [[UIView alloc] initWithFrame:CGRectMake(0, 0, 70, 70)];
     self.fab.userInteractionEnabled = YES;
     self.fab.layer.cornerRadius = 20;
@@ -533,7 +533,7 @@ static UIColor *VDHexRGBA(unsigned hex, CGFloat a) {
         [[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(fabPanned:)];
     [self.fab addGestureRecognizer:fabPan];
     // A pan recognizer never fires on a stationary touch (it stays `possible`
-    // until movement, then fails on touch-up) — the tap needs its own recognizer.
+    // until movement, then fails on touch-up) â€” the tap needs its own recognizer.
     UITapGestureRecognizer *fabTap =
         [[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(fabTapped)];
     [self.fab addGestureRecognizer:fabTap];
@@ -549,7 +549,7 @@ static UIColor *VDHexRGBA(unsigned hex, CGFloat a) {
     CGFloat h = self.view.bounds.size.height;
     if (self.rail) {
         CGFloat colH = 56 * 3 + 14 * 2;   // three chips, 14pt gap
-        // bounds+center, not frame — the rail carries a hide transform.
+        // bounds+center, not frame â€” the rail carries a hide transform.
         self.rail.bounds = CGRectMake(0, 0, 56, colH);
         self.rail.center = CGPointMake(20 + 28, floor((h - colH) / 2) + colH / 2);
         self.railHomeBtn.frame = CGRectMake(0, 0, 56, 56);
@@ -608,12 +608,12 @@ static UIColor *VDHexRGBA(unsigned hex, CGFloat a) {
         self.railHandle.alpha = 0;
         self.railHandle.userInteractionEnabled = NO;
     } completion:^(BOOL finished) {
-        // Interrupted by a re-tuck — leave the handle visible for that state.
+        // Interrupted by a re-tuck â€” leave the handle visible for that state.
         if (!self.railHidden) self.railHandle.hidden = YES;
     }];
 }
 
-/** The pane container is brought to front on every browserPane message — the
+/** The pane container is brought to front on every browserPane message â€” the
  *  rail/handle/FAB must stay above it. */
 - (void)bringRailToFront {
     if (self.rail) [self.view bringSubviewToFront:self.rail];
@@ -733,7 +733,7 @@ static UIColor *VDHexRGBA(unsigned hex, CGFloat a) {
  * pushes the whole list via `syncTabs`; this keeps ONE live WKWebView per tab,
  * so switching back restores that tab's page (and playback) instead of showing
  * the previous tab's content. Before this the shell only ever had one browsing
- * WebView — every tab switch either navigated it or left it on the old page.
+ * WebView â€” every tab switch either navigated it or left it on the old page.
  */
 - (void)applySyncTabs:(NSDictionary *)payload {
     NSArray *list = [payload[@"tabs"] isKindOfClass:NSArray.class] ? payload[@"tabs"] : nil;
@@ -768,7 +768,7 @@ static UIColor *VDHexRGBA(unsigned hex, CGFloat a) {
             NSURL *url = urlString.length ? [NSURL URLWithString:urlString] : nil;
             if (url) [web loadRequest:[NSURLRequest requestWithURL:url]];
         }
-        if ([next containsObject:web]) continue;   // duplicate id — keep the first
+        if ([next containsObject:web]) continue;   // duplicate id â€” keep the first
         [next addObject:web];
         nextById[tabId] = web;
     }
@@ -795,7 +795,7 @@ static UIColor *VDHexRGBA(unsigned hex, CGFloat a) {
 
     // EVERY tab view stays in the hierarchy. Removing a WKWebView from its
     // superview tears down its render surface, so the next insert has to
-    // repaint the whole page — that was the blank "loading" flash on every
+    // repaint the whole page â€” that was the blank "loading" flash on every
     // tab switch. Visibility is alpha only: inactive tabs keep their live
     // pages (and playback) mounted and come back instantly, like Safari.
     //
@@ -925,9 +925,9 @@ static NSString *VDVideoIdFromURL(NSString *urlString) {
 
 /** The ANDROID_VR innertube client is the one client YouTube still answers
  *  with plain, un-ciphered `url` fields on every format. The WEB client (what
- *  a desktop browser asks for) returns streamingData with NO urls at all —
+ *  a desktop browser asks for) returns streamingData with NO urls at all â€”
  *  only `serverAbrStreamingUrl` and a signatureCipher on the single muxed
- *  format — so a watch-page scrape can never yield a downloadable stream.
+ *  format â€” so a watch-page scrape can never yield a downloadable stream.
  *  Verified: 27/27 formats with direct urls, Range requests serve real MP4. */
 static NSString *const kVDPlayerEndpoint =
     @"https://www.youtube.com/youtubei/v1/player?prettyPrint=false";
@@ -947,7 +947,7 @@ static NSString *const kVDPlayerUA =
     NSString *videoId = VDVideoIdFromURL(urlString);
     [self localPushLog:[NSString stringWithFormat:@"analyze: req=%@ videoId=%@ url=%@", requestId ?: @"?", videoId ?: @"(none)", urlString ?: @""]];
     if (!videoId.length) {
-        // Not a YouTube watchable URL — the UI falls back to treating the
+        // Not a YouTube watchable URL â€” the UI falls back to treating the
         // link as a direct media stream.
         self.analyzeVia = @"none";
         [self sendAnalyzeResult:requestId ok:NO videoDetails:nil streamingData:nil status:nil];
@@ -969,7 +969,7 @@ static NSString *const kVDPlayerUA =
     // Deliberately NOT browsingConfiguration: that one installs the `vd`
     // message handler (a retain cycle per view) and the page sniffer, which
     // would report the extract page's own videos as detections. Only the data
-    // store matters here — it is what carries the YouTube session cookies.
+    // store matters here â€” it is what carries the YouTube session cookies.
     WKWebViewConfiguration *config = [WKWebViewConfiguration new];
     config.websiteDataStore = [WKWebsiteDataStore defaultDataStore];
     config.allowsInlineMediaPlayback = YES;
@@ -989,7 +989,7 @@ static NSString *const kVDPlayerUA =
     NSMutableDictionary *remaining = [NSMutableDictionary dictionary];
     [queued enumerateKeysAndObjectsUsingBlock:^(NSString *vid, NSString *reqId, BOOL *stop) {
         (void)stop;
-        // Prefer the active browsing tab when it's already on this watch page —
+        // Prefer the active browsing tab when it's already on this watch page â€”
         // the page's own player has the resolved, session-valid streams.
         WKWebView *active = [self activeTab];
         NSString *activeUrl = active.URL.absoluteString ?: @"";
@@ -1122,7 +1122,7 @@ static NSString *const kVDPlayerUA =
                                   status:status];
             return;
         }
-        // Page refused or the script failed — still try the native POST.
+        // Page refused or the script failed â€” still try the native POST.
         [strongSelf localPushLog:[NSString stringWithFormat:@"analyze: page path no stream (status=%@ reason=%@ err=%@) -> native", status ?: @"nil", reason ?: @"nil", error.localizedDescription ?: @"nil"]];
         [strongSelf analyzeWithNativeRequest:videoId requestId:requestId];
     }];
@@ -1203,7 +1203,7 @@ static NSString *const kVDPlayerUA =
     if (status) payload[@"status"] = status;
     NSString *via = self.analyzeVia;
     if ([via isEqualToString:@"native"] && self.analyzePageStatus.length) {
-        // The page path ran first and got a definite answer — say so, otherwise
+        // The page path ran first and got a definite answer â€” say so, otherwise
         // a native LOGIN_REQUIRED hides the fact that the session attempt was
         // made and what it returned.
         via = [NSString stringWithFormat:@"native after %@", self.analyzePageStatus];
@@ -1237,7 +1237,7 @@ static NSString *const kVDPlayerUA =
     }];
 }
 
-#pragma mark - Framed browsing pane (v1-spec §1, browser-slot)
+#pragma mark - Framed browsing pane (v1-spec Â§1, browser-slot)
 
 /** Undo the pane treatment on a browsing view that is going away from the slot. */
 - (void)resetPaneForWebView:(WKWebView *)web {
@@ -1263,7 +1263,7 @@ static NSString *const kVDPlayerUA =
 
 /**
  * Reveal/hide the placed pane, mirroring the UI's animation (fade + 16pt
- * slide-in, 350 ms in / 220 ms out). The page keeps loading while hidden —
+ * slide-in, 350 ms in / 220 ms out). The page keeps loading while hidden â€”
  * alpha, not `hidden`, so WebKit never suspends rendering.
  */
 - (void)setPaneVisible:(BOOL)visible onView:(UIView *)view animated:(BOOL)animated {
@@ -1325,12 +1325,12 @@ static NSString *const kVDPlayerUA =
         web.frame = self.view.bounds;
         // Home screen: nothing of this page is on screen, so stop it painting.
         // Leaving it at alpha 1 kept a full-screen (often video-playing) page
-        // compositing underneath the animated chrome — the lag when going
+        // compositing underneath the animated chrome â€” the lag when going
         // home with YouTube in the background. alpha, not `hidden`: the page
         // stays alive, keeps its playback, and comes back without a reload.
         web.alpha = 0.0;
         web.userInteractionEnabled = NO;
-        [self showRail];   // pane gone (home) — the rail returns
+        [self showRail];   // pane gone (home) â€” the rail returns
         return;
     }
 
@@ -1339,7 +1339,7 @@ static NSString *const kVDPlayerUA =
     BOOL visible = ![payload[@"visible"] isKindOfClass:NSNumber.class]
         || [payload[@"visible"] boolValue];
 
-    // Static-frame wipe: `frame` is the full slot — the WebView keeps that
+    // Static-frame wipe: `frame` is the full slot â€” the WebView keeps that
     // size for the whole sweep (WK relayouts are what made the wipe lag and
     // reload Google pages). x/y/w/h is the currently visible clip rect that
     // the container follows; legacy payloads without `frame` fill it exactly.
@@ -1361,7 +1361,7 @@ static NSString *const kVDPlayerUA =
     if (web.superview != self.paneContainer) {
         [self.paneContainer addSubview:web];
         web.autoresizingMask = UIViewAutoresizingNone;
-        web.layer.cornerRadius = 0;   // the container clips — the webview never does
+        web.layer.cornerRadius = 0;   // the container clips â€” the webview never does
         web.layer.masksToBounds = NO;
         web.alpha = 1.0;             // the container fades, not the webview
         web.transform = CGAffineTransformIdentity;
@@ -1376,7 +1376,7 @@ static NSString *const kVDPlayerUA =
     [self.view bringSubviewToFront:self.paneContainer]; // over the chrome, clipped to the rect
     [self setPaneVisible:visible onView:self.paneContainer animated:YES];
     [self bringRailToFront];   // overlays always above the pane
-    if (!visible) [self showRail];   // pane leaving (home sweep) — rail returns
+    if (!visible) [self showRail];   // pane leaving (home sweep) â€” rail returns
 }
 
 #pragma mark - Page-load relay (drives the UI's load -> done gate)
@@ -1427,7 +1427,7 @@ static NSString *const kVDPlayerUA =
     [self relayPageLoadState:@"start" url:webView.URL.absoluteString message:nil];
 }
 
-// canGoBack/canGoForward flip at commit — relay before the page finishes
+// canGoBack/canGoForward flip at commit â€” relay before the page finishes
 // loading so the chevrons respond right after a back/forward tap.
 - (void)webView:(WKWebView *)webView didCommitNavigation:(WKNavigation *)navigation {
     if (webView != [self activeTab]) return;
@@ -1457,7 +1457,7 @@ static NSString *const kVDPlayerUA =
     [self relayLoadFailure:error forWebView:webView];
 }
 
-/** Cancelled (-999) is not a failure — it fires on redirects, stop, and on
+/** Cancelled (-999) is not a failure â€” it fires on redirects, stop, and on
  *  every superseded provisional load (meta-refresh pages hit it constantly). */
 - (void)relayLoadFailure:(NSError *)error forWebView:(WKWebView *)webView {
     if (![self shouldRelayLoadForWebView:webView]) return;
@@ -1467,7 +1467,7 @@ static NSString *const kVDPlayerUA =
                      message:error.localizedDescription];
 }
 
-/** Block HTTP redirects that try to open the YouTube app (302 → youtube://
+/** Block HTTP redirects that try to open the YouTube app (302 â†’ youtube://
  *  or itms-apps://). Without this, tapping a YouTube link can jump out of
  *  the in-app browser into the native YouTube app. */
 - (void)webView:(WKWebView *)webView
@@ -1480,7 +1480,7 @@ static NSString *const kVDPlayerUA =
     }
     NSHTTPURLResponse *http = (NSHTTPURLResponse *)navigationResponse.response;
     NSInteger code = http.statusCode;
-    // Only inspect redirects (3xx) — the Location header carries the target
+    // Only inspect redirects (3xx) â€” the Location header carries the target
     if (code >= 300 && code < 400) {
         NSString *location = http.allHeaderFields[@"Location"] ?: http.allHeaderFields[@"location"];
         if (location.length) {
@@ -1502,10 +1502,10 @@ static NSString *const kVDPlayerUA =
 }
 
 /** m.youtube.com serves the mobile site (sticky mini-player and all) no
- *  matter the UA — rewrite top-level loads to www, like the Expo shell.
- *  Custom schemes (youtube://, vnd.youtube://, itms-apps:// …) are CANCELLED:
+ *  matter the UA â€” rewrite top-level loads to www, like the Expo shell.
+ *  Custom schemes (youtube://, vnd.youtube://, itms-apps:// â€¦) are CANCELLED:
  *  allowing them hands the URL to the system and iOS yanks the user out into
- *  the native app — an in-app browser must swallow those deep links. */
+ *  the native app â€” an in-app browser must swallow those deep links. */
 - (void)webView:(WKWebView *)webView
     decidePolicyForNavigationAction:(WKNavigationAction *)navigationAction
                     decisionHandler:(void (^)(WKNavigationActionPolicy))decisionHandler {
@@ -1533,8 +1533,8 @@ static NSString *const kVDPlayerUA =
         }
     }
     // Universal-link handoff guard. A USER TAP on a plain https://www.youtube.com
-    // link can be handed off to the native YouTube app by iOS — the link's
-    // associated domain belongs to YouTube — so no youtube:// scheme ever
+    // link can be handed off to the native YouTube app by iOS â€” the link's
+    // associated domain belongs to YouTube â€” so no youtube:// scheme ever
     // appears and the scheme filter above never fires. Cancelling the tap and
     // re-issuing it as a PROGRAMMATIC load keeps the URL inside this web view:
     // iOS only performs the handoff for user-initiated link activations, and a
@@ -1599,6 +1599,7 @@ static NSString *const kVDPlayerUA =
 
 - (void)startHLSDownloadWithID:(NSString *)jobId urlString:(NSString *)urlString title:(NSString *)title ext:(NSString *)ext {
     [self.hlsCancelled removeObject:jobId];
+    [self localPushLog:[NSString stringWithFormat:@"hls: start job=%@ url=%@", jobId, [urlString substringToIndex:MIN((NSUInteger)120, urlString.length)]]];
     NSMutableDictionary *meta = [NSMutableDictionary dictionaryWithDictionary:self.jobMetaMap[jobId] ?: @{}];
     meta[@"url"] = urlString;
     meta[@"ext"] = ext.length ? ext : @"ts";
@@ -1618,7 +1619,10 @@ static NSString *const kVDPlayerUA =
             if (d) playlist = [[NSString alloc] initWithData:d encoding:NSUTF8StringEncoding];
         }
         if (!playlist.length) {
-            dispatch_async(dispatch_get_main_queue(), ^{ [self2 sendToChrome:@{ @"source": @"vd-native", @"type": @"download-progress", @"payload": @{ @"id": jobId, @"status": @"error", @"error": err.localizedDescription ?: @"Failed to fetch HLS playlist" } }]; });
+            dispatch_async(dispatch_get_main_queue(), ^{
+                [self2 localPushLog:[NSString stringWithFormat:@"hls: playlist fetch failed job=%@ err=%@", jobId, err.localizedDescription ?: @"unknown"]];
+                [self2 sendToChrome:@{ @"source": @"vd-native", @"type": @"download-progress", @"payload": @{ @"id": jobId, @"status": @"error", @"error": err.localizedDescription ?: @"Failed to fetch HLS playlist" } }];
+            });
             return;
         }
 
@@ -1649,7 +1653,7 @@ static NSString *const kVDPlayerUA =
             err = nil;
             NSString *media = [NSString stringWithContentsOfURL:[NSURL URLWithString:mediaURLString] encoding:NSUTF8StringEncoding error:&err];
             if (!media.length) { NSData *d=[NSData dataWithContentsOfURL:[NSURL URLWithString:mediaURLString] options:0 error:&err]; if(d) media=[[NSString alloc] initWithData:d encoding:NSUTF8StringEncoding]; }
-            if (!media.length) { dispatch_async(dispatch_get_main_queue(), ^{ [self2 sendToChrome:@{ @"source": @"vd-native", @"type": @"download-progress", @"payload": @{ @"id": jobId, @"status": @"error", @"error": @"Failed to fetch HLS media playlist" } }]; }); return; }
+            if (!media.length) { dispatch_async(dispatch_get_main_queue(), ^{ [self2 localPushLog:[NSString stringWithFormat:@"hls: media playlist fetch failed job=%@ err=%@", jobId, err.localizedDescription ?: @"unknown"]]; [self2 sendToChrome:@{ @"source": @"vd-native", @"type": @"download-progress", @"payload": @{ @"id": jobId, @"status": @"error", @"error": @"Failed to fetch HLS media playlist" } }]; }); return; }
             playlist = media;
             baseURL = [NSURL URLWithString:mediaURLString];
             lines = [playlist componentsSeparatedByCharactersInSet:[NSCharacterSet newlineCharacterSet]];
@@ -1663,9 +1667,13 @@ static NSString *const kVDPlayerUA =
             if (u) [segments addObject:u];
         }
         if (segments.count == 0) {
-            dispatch_async(dispatch_get_main_queue(), ^{ [self2 sendToChrome:@{ @"source": @"vd-native", @"type": @"download-progress", @"payload": @{ @"id": jobId, @"status": @"error", @"error": @"No HLS segments found" } }]; });
+            dispatch_async(dispatch_get_main_queue(), ^{
+                [self2 localPushLog:[NSString stringWithFormat:@"hls: no segments job=%@", jobId]];
+                [self2 sendToChrome:@{ @"source": @"vd-native", @"type": @"download-progress", @"payload": @{ @"id": jobId, @"status": @"error", @"error": @"No HLS segments found" } }];
+            });
             return;
         }
+        [self2 localPushLog:[NSString stringWithFormat:@"hls: segments=%lu job=%@", (unsigned long)segments.count, jobId]];
 
         NSString *destDir = [self2 privateDownloadDirectory];
         NSString *useExt = ext.length ? ext : @"ts";
@@ -1675,7 +1683,10 @@ static NSString *const kVDPlayerUA =
         [[NSFileManager defaultManager] createFileAtPath:tmpPath contents:nil attributes:nil];
         NSFileHandle *fh = [NSFileHandle fileHandleForWritingAtPath:tmpPath];
         if (!fh) {
-            dispatch_async(dispatch_get_main_queue(), ^{ [self2 sendToChrome:@{ @"source": @"vd-native", @"type": @"download-progress", @"payload": @{ @"id": jobId, @"status": @"error", @"error": @"Could not create output file" } }]; });
+            dispatch_async(dispatch_get_main_queue(), ^{
+                [self2 localPushLog:[NSString stringWithFormat:@"hls: output file create failed job=%@", jobId]];
+                [self2 sendToChrome:@{ @"source": @"vd-native", @"type": @"download-progress", @"payload": @{ @"id": jobId, @"status": @"error", @"error": @"Could not create output file" } }];
+            });
             return;
         }
 
@@ -1694,7 +1705,10 @@ static NSString *const kVDPlayerUA =
                 [[[NSURLSession sharedSession] dataTaskWithRequest:req completionHandler:^(NSData *d, NSURLResponse *resp, NSError *e){ data=d; segErr=e; dispatch_semaphore_signal(sem);} ] resume];
                 dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(60*NSEC_PER_SEC)));
                 if (!data.length) {
-                    dispatch_async(dispatch_get_main_queue(), ^{ [self2 sendToChrome:@{ @"source": @"vd-native", @"type": @"download-progress", @"payload": @{ @"id": jobId, @"status": @"error", @"error": segErr.localizedDescription ?: @"Failed to download HLS segment" } }]; });
+                    dispatch_async(dispatch_get_main_queue(), ^{
+                        [self2 localPushLog:[NSString stringWithFormat:@"hls: segment failed job=%@ i=%lu/%lu err=%@", jobId, (unsigned long)i, (unsigned long)total, segErr.localizedDescription ?: @"unknown"]];
+                        [self2 sendToChrome:@{ @"source": @"vd-native", @"type": @"download-progress", @"payload": @{ @"id": jobId, @"status": @"error", @"error": segErr.localizedDescription ?: @"Failed to download HLS segment" } }];
+                    });
                     failed = YES;
                 } else {
                     [fh writeData:data];
@@ -1718,6 +1732,7 @@ static NSString *const kVDPlayerUA =
         if ([[NSFileManager defaultManager] fileExistsAtPath:destPath]) { [[NSFileManager defaultManager] removeItemAtPath:destPath error:nil]; }
         [[NSFileManager defaultManager] moveItemAtPath:tmpPath toPath:destPath error:nil];
         dispatch_async(dispatch_get_main_queue(), ^{
+            [self2 localPushLog:[NSString stringWithFormat:@"hls: complete job=%@ bytes=%lld segments=%lu", jobId, received, (unsigned long)total]];
             [self2 clearJobTracking:jobId];
             [self2 sendToChrome:@{ @"source": @"vd-native", @"type": @"download-progress", @"payload": @{ @"id": jobId, @"status": @"complete", @"filePath": destPath, @"receivedBytes": @(received), @"totalBytes": @(received) } }];
             [self2 sendStorageInfo];
@@ -1797,7 +1812,7 @@ static NSString *const kVDPlayerUA =
         return;
     }
 
-    // Task is gone (relaunch/eviction) — restart from stored metadata.
+    // Task is gone (relaunch/eviction) â€” restart from stored metadata.
     NSDictionary *meta = self.jobMetaMap[jobId];
     NSString *url = meta[@"url"];
     if (url.length) {
@@ -1883,7 +1898,7 @@ static NSString *const kVDPlayerUA =
     NSString *jobId = self.taskJobMap[@(downloadTask.taskIdentifier)];
     if (!jobId) return;
     // Paused jobs stay paused in the UI even if suspend() is a no-op for
-    // background-session tasks — just stop forwarding events.
+    // background-session tasks â€” just stop forwarding events.
     if (self.pausedJobs[jobId]) return;
 
     // Speed: EMA over throttled ticks (>= 250 ms apart).
@@ -1903,7 +1918,7 @@ static NSString *const kVDPlayerUA =
         self.lastTickAt[jobId] = @(now);
         self.lastTickBytes[jobId] = @(totalBytesWritten);
     } else {
-        // Too soon since the last send — skip this callback entirely.
+        // Too soon since the last send â€” skip this callback entirely.
         return;
     }
 
@@ -2412,7 +2427,7 @@ static NSString *const kVDPlayerUA =
         if ([url isKindOfClass:NSString.class] && url.length) {
             NSURL *parsed = [NSURL URLWithString:url];
             if (!parsed) {
-                // NSURL rejects raw spaces / non-ASCII — percent-encode the
+                // NSURL rejects raw spaces / non-ASCII â€” percent-encode the
                 // illegal bytes (leaving the RFC3986 set intact) and retry,
                 // so a sloppy URL never turns into a silently dropped search.
                 static NSCharacterSet *urlLegal;
@@ -2438,7 +2453,7 @@ static NSString *const kVDPlayerUA =
     } else if ([type isEqualToString:@"reload"]) {
         [[self activeTab] reload];
     } else if ([type isEqualToString:@"pull-refresh"]) {
-        // Browsing page pulled down at its top — let the chrome run its
+        // Browsing page pulled down at its top â€” let the chrome run its
         // refresh flow (spinner + reload), same as the Expo shell.
         if (message.webView == [self activeTab]) {
             [self sendToChrome:@{ @"source": @"vd-native", @"type": @"pullRefresh", @"payload": @{} }];
@@ -2478,7 +2493,7 @@ static NSString *const kVDPlayerUA =
         [self removeNativeDownloadWithID:payload[@"id"]];
     } else if ([type isEqualToString:@"useCellular"]) {
         // Cellular is always allowed (config.allowsCellularAccess = YES); the
-        // action exists for future Wi-Fi-only gating — acknowledge no-op.
+        // action exists for future Wi-Fi-only gating â€” acknowledge no-op.
     } else if ([type isEqualToString:@"storageInfo"]) {
         [self sendStorageInfo];
     } else if ([type isEqualToString:@"shareFile"]) {
@@ -2495,3 +2510,4 @@ static NSString *const kVDPlayerUA =
 }
 
 @end
+
