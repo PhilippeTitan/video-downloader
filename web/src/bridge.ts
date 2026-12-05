@@ -301,3 +301,33 @@ export function requestAnalysis(url: string, timeoutMs = 25000): Promise<PlayerA
     sendNativeAction('analyze', { id, url })
   })
 }
+
+
+let cookiesSeq = 0
+const pendingCookies = new Map<string, (result: string | null) => void>()
+let cookiesListenerInstalled = false
+function installCookiesListener(): void {
+  if (cookiesListenerInstalled || typeof window === 'undefined') return
+  cookiesListenerInstalled = true
+  window.addEventListener('message', (event: MessageEvent) => {
+    const data = event.data
+    if (!isNativeEnvelope(data) || data.type !== 'cookies-result') return
+    const payload = (data.payload ?? {}) as { id?: string; cookies?: string }
+    if (!payload.id) return
+    const resolve = pendingCookies.get(payload.id)
+    if (!resolve) return
+    pendingCookies.delete(payload.id)
+    resolve(typeof payload.cookies === 'string' ? payload.cookies : null)
+  })
+}
+
+export function requestCookies(timeoutMs = 8000): Promise<string | null> {
+  if (!hasNativeShell()) return Promise.resolve(null)
+  installCookiesListener()
+  const id = 'ck' + (++cookiesSeq)
+  return new Promise((resolve) => {
+    const timer = setTimeout(() => { pendingCookies.delete(id); resolve(null) }, timeoutMs)
+    pendingCookies.set(id, (result) => { clearTimeout(timer); resolve(result) })
+    sendNativeAction('getCookies', { id })
+  })
+}

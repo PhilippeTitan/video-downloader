@@ -5,10 +5,12 @@ import uuid
 from pathlib import Path
 from urllib.parse import quote
 
-from fastapi import FastAPI, HTTPException, Query
+from fastapi import FastAPI, HTTPException, Query, Body
 from fastapi.responses import FileResponse, JSONResponse
+from fastapi.middleware.cors import CORSMiddleware
 
 app = FastAPI()
+app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_methods=["*"], allow_headers=["*"])
 TMP = Path(os.environ.get("TMPDIR", "/tmp")) / "vd"
 TMP.mkdir(parents=True, exist_ok=True)
 
@@ -26,13 +28,34 @@ def health():
     return {"ok": True}
 
 
+@app.post("/session")
+def create_session(payload: dict = Body(...)):
+    cookies = payload.get("cookies") or ""
+    if not isinstance(cookies, str) or len(cookies) < 10:
+        return JSONResponse({"ok": False, "error": "cookies required"}, status_code=400)
+    sid = uuid.uuid4().hex
+    p = TMP / f"cookies-{sid}.txt"
+    p.write_text(cookies, encoding="utf-8")
+    return {"ok": True, "sessionId": sid}
+
+
+def _cookie_file(session: str | None):
+    if not session:
+        return None
+    p = TMP / f"cookies-{session}.txt"
+    if p.exists():
+        return str(p)
+    return None
+
+
 @app.get("/info")
-def info(url: str = Query(...)):
+def info(url: str = Query(...), session: str | None = Query(None)):
     try:
-        cmd = YTDLP_BASE + [
-            "--dump-single-json",
-            url,
-        ]
+        cmd = list(YTDLP_BASE)
+        cf = _cookie_file(session)
+        if cf:
+            cmd += ["--cookies", cf]
+        cmd += ["--dump-single-json", url]
         p = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
         if p.returncode != 0:
             return JSONResponse({"ok": False, "error": (p.stderr or p.stdout)[-2000:]}, status_code=502)
@@ -69,11 +92,15 @@ def info(url: str = Query(...)):
 
 
 @app.get("/download")
-def download(url: str = Query(...), format: str = Query("best[ext=mp4]/best")):
+def download(url: str = Query(...), format: str = Query("best[ext=mp4]/best"), session: str | None = Query(None)):
     # Download+merge on server then return file. Simple and reliable for iPad client.
     out_id = uuid.uuid4().hex[:12]
     out_tpl = str(TMP / f"{out_id}.%(ext)s")
-    cmd = YTDLP_BASE + [
+    cmd = list(YTDLP_BASE)
+    cf = _cookie_file(session)
+    if cf:
+        cmd += ["--cookies", cf]
+    cmd += [
         "-f", format,
         "--merge-output-format", "mp4",
         "-o", out_tpl,

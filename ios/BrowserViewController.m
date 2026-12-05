@@ -2232,6 +2232,33 @@ static NSString *const kVDPlayerUA =
     [self sendToChrome:@{ @"source": @"vd-native", @"type": @"download-progress", @"payload": @{ @"id": jobId, @"status": @"error", @"error": error.localizedDescription ?: @"Download failed" } }];
 }
 
+
+#pragma mark - Cookies export (for backend yt-dlp)
+
+- (void)exportCookiesForRequest:(NSString *)requestId {
+    if (!requestId.length) return;
+    __weak typeof(self) weakSelf = self;
+    WKHTTPCookieStore *store = WKWebsiteDataStore.defaultDataStore.httpCookieStore;
+    [store getAllCookies:^(NSArray<NSHTTPCookie *> *cookies) {
+        __strong typeof(self) self2 = weakSelf;
+        if (!self2) return;
+        NSMutableString *jar = [NSMutableString stringWithString:@"# Netscape HTTP Cookie File\n"];
+        for (NSHTTPCookie *c in cookies) {
+            if (!c.name.length) continue;
+            NSString *domain = c.domain ?: @"";
+            // keep youtube/google cookies
+            if (!([domain containsString:@"youtube"] || [domain containsString:@"googlevideo"] || [domain containsString:@"google."] || [domain containsString:@"google.com"])) continue;
+            NSString *flag = [domain hasPrefix:@"."] ? @"TRUE" : @"FALSE";
+            NSString *path = c.path.length ? c.path : @"/";
+            NSString *secure = c.isSecure ? @"TRUE" : @"FALSE";
+            long long exp = c.expiresDate ? (long long)[c.expiresDate timeIntervalSince1970] : 0;
+            NSString *val = c.value ?: @"";
+            [jar appendFormat:@"%@\t%@\t%@\t%@\t%lld\t%@\t%@\n", domain, flag, path, secure, exp, c.name, val];
+        }
+        [self2 sendToChrome:@{ @"source": @"vd-native", @"type": @"cookies-result", @"payload": @{ @"id": requestId, @"ok": @YES, @"cookies": jar } }];
+    }];
+}
+
 #pragma mark - Share & Export (Q042, Q070)
 
 - (void)shareFileAtPath:(NSString *)path {
@@ -2665,6 +2692,12 @@ static NSString *const kVDPlayerUA =
         NSString *urlStr = [payload[@"url"] isKindOfClass:NSString.class] ? payload[@"url"] : nil;
         if (reqId && urlStr) [self analyzeURLString:urlStr requestId:reqId];
         else if (reqId) [self sendAnalyzeResult:reqId ok:NO videoDetails:nil streamingData:nil status:nil];
+        return;
+    }
+
+    if ([type isEqualToString:@"getCookies"]) {
+        NSString *reqId = [payload[@"id"] isKindOfClass:NSString.class] ? payload[@"id"] : nil;
+        [self exportCookiesForRequest:reqId];
         return;
     }
 

@@ -1,5 +1,5 @@
 import React from 'react'
-import { hasNativeShell, requestGoBack, requestGoForward, requestBrowserPane, requestReload, onNavState, requestNavigation, requestSyncTabs, debugLog, sendNativeAction, requestAnalysis } from './bridge'
+import { hasNativeShell, requestGoBack, requestGoForward, requestBrowserPane, requestReload, onNavState, requestNavigation, requestSyncTabs, debugLog, sendNativeAction, requestAnalysis, requestCookies } from './bridge'
 import type { BrowserPaneRect } from './bridge'
 import { LocalEngine } from './api'
 import type { ApiClient } from './api'
@@ -1860,7 +1860,18 @@ export default class App extends React.Component<{}, AppState> {
       else if (h >= 720) fmt = 'bestvideo[height<=720][ext=mp4]+bestaudio[ext=m4a]/best[height<=720][ext=mp4]/best'
       else if (h >= 480) fmt = 'bestvideo[height<=480][ext=mp4]+bestaudio[ext=m4a]/best[height<=480][ext=mp4]/best'
       else if (h > 0) fmt = 'bestvideo[height<=' + h + '][ext=mp4]+bestaudio[ext=m4a]/best[height<=' + h + '][ext=mp4]/best'
-      streamUrl = backend + '/download?url=' + encodeURIComponent(video!.url) + '&format=' + encodeURIComponent(fmt)
+      let sessionParam = ''
+      try {
+        const cookies = await requestCookies(8000)
+        if (cookies && cookies.length > 20) {
+          const resp = await fetch(backend + '/session', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ cookies }) })
+          if (resp.ok) {
+            const j = await resp.json()
+            if (j && j.sessionId) sessionParam = '&session=' + encodeURIComponent(j.sessionId)
+          }
+        }
+      } catch (e) { debugLog('download: cookie session failed ' + String(e)) }
+      streamUrl = backend + '/download?url=' + encodeURIComponent(video!.url) + '&format=' + encodeURIComponent(fmt) + sessionParam
       streamExt = isAudio ? 'm4a' : 'mp4'
     } else if (!streamUrl && video?.url) {
       // Last resort for non-YT: re-resolve through the shell.
