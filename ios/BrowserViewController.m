@@ -1943,6 +1943,30 @@ static NSString *const kVDPlayerUA =
     NSString *jobId = self.taskJobMap[@(downloadTask.taskIdentifier)];
     if (!jobId) return;
 
+    NSInteger httpStatus = 0;
+    if ([downloadTask.response isKindOfClass:NSHTTPURLResponse.class]) {
+        httpStatus = ((NSHTTPURLResponse *)downloadTask.response).statusCode;
+    }
+    unsigned long long tmpSize = 0;
+    NSDictionary *tmpAttrs = [NSFileManager.defaultManager attributesOfItemAtPath:location.path error:nil];
+    tmpSize = [tmpAttrs fileSize];
+
+    // Non-2xx (e.g. 403/429/404) or empty body means the download did not produce media.
+    if ((httpStatus != 0 && (httpStatus < 200 || httpStatus >= 300)) || tmpSize == 0) {
+        [self localPushLog:[NSString stringWithFormat:@"dl: bad response id=%@ http=%ld tmpBytes=%llu", jobId, (long)httpStatus, tmpSize]];
+        [self clearJobTracking:jobId];
+        [self sendToChrome:@{
+            @"source": @"vd-native",
+            @"type": @"download-progress",
+            @"payload": @{
+                @"id": jobId,
+                @"status": @"error",
+                @"error": [NSString stringWithFormat:@"Download failed (HTTP %ld, %llu bytes)", (long)httpStatus, tmpSize],
+            }
+        }];
+        return;
+    }
+
     NSString *destDir = [self privateDownloadDirectory];
     NSString *filename = [NSString stringWithFormat:@"%@.%@", jobId, [self extensionForJob:jobId]];
     NSString *destPath = [destDir stringByAppendingPathComponent:filename];
@@ -1958,7 +1982,7 @@ static NSString *const kVDPlayerUA =
         NSDictionary *attrs = [NSFileManager.defaultManager attributesOfItemAtPath:destPath error:nil];
         fileSize = [attrs fileSize];
     }
-    [self localPushLog:[NSString stringWithFormat:@"dl: complete id=%@ bytes=%llu file=%@ err=%@", jobId, fileSize, filename, moveErr.localizedDescription ?: @"none"]];
+    [self localPushLog:[NSString stringWithFormat:@"dl: complete id=%@ bytes=%llu http=%ld file=%@ err=%@", jobId, fileSize, (long)httpStatus, filename, moveErr.localizedDescription ?: @"none"]];
 
     [self clearJobTracking:jobId];
 
