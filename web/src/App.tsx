@@ -311,10 +311,8 @@ export default class App extends React.Component<{}, AppState> {
   nm = ''
   ad = ''
   lastN?: number
-  sfGo = false
   pos: Record<string, { x: number; y: number }> = {}
   pp: Array<{ l: number; w: number }> = []
-  afterNew: (() => void) | null = null
   afterTs: (() => void) | null = null
   afterClose: (() => void) | null = null
   privNext = false
@@ -432,6 +430,285 @@ export default class App extends React.Component<{}, AppState> {
   lastTickAt = 0
   lastLoopAt = 0
   tickRaf = 0
+  /** ---- Search sweep ------------------------------------------------
+   *  The sweep (bar rises -> scan -> load -> results -> reverse dive) used to
+   *  be advanced by the 30 ms tick, so every frame was a full `setState` and a
+   *  re-render of the whole screen — exactly while the native pane was busy
+   *  loading YouTube. Now the phases are wall-clock driven by their own rAF,
+   *  `sweepSp` holds the phase progress on the instance (never in React state)
+   *  and `applySweep()` pushes it straight to the DOM nodes. React renders
+   *  once per phase boundary (seven per search) instead of ~100 times. */
+  sweepSp = 0
+  sweepMs = 0
+  sweepT0 = 0
+  sweepRaf = 0
+  seqPhase = ''
+  homeRef = React.createRef<HTMLDivElement>()
+  barInnerRef = React.createRef<HTMLDivElement>()
+  laserRef = React.createRef<HTMLDivElement>()
+  runnerRef = React.createRef<SVGSVGElement>()
+  resultsRef = React.createRef<HTMLDivElement>()
+
+  /** Phase durations in ms — the tick constants the choreography was tuned
+   *  with (sp += dt / N), expressed as wall-clock lengths. */
+  static seqMs: Record<string, number> = {
+    fade: 667,
+    scan: 1200,
+    scanSkip: 750,
+    load: 750,
+    done: 429,
+    rdown: 750,
+    rup: 667,
+    rfade: 375,
+  }
+
+  /** Every derived sweep value, as a pure function of (phase, progress).
+   *  `render` and the imperative writer both read this, so the two can never
+   *  drift apart. */
+  sweepCalc(
+    phase: string,
+    sp: number,
+    o: { mainH: number; skip: boolean; webviewSrc: string; tsp: number; native: boolean; resTop: number },
+  ) {
+    const eio = (x: number) => (x < 0.5 ? 4 * x * x * x : 1 - Math.pow(-2 * x + 2, 3) / 2)
+    const mainH = o.mainH || 1180
+    const dockDelta = mainH / 2 - 78
+    const diveEnd = mainH / 2 - 70
+    const rY =
+      phase === 'rdown'
+        ? -dockDelta + (dockDelta + diveEnd) * eio(sp)
+        : phase === 'rup'
+          ? diveEnd * (1 - eio(sp))
+          : phase === 'rfade'
+            ? 0
+            : null
+    const barUpP =
+      phase === 'scan'
+        ? eio(sp)
+        : phase === 'load' || phase === 'done'
+          ? 1
+          : rY !== null
+            ? Math.max(0, Math.min(1, -rY / dockDelta))
+            : o.webviewSrc && phase !== 'rfade'
+              ? 1
+              : 0
+    return {
+      mainH,
+      dockDelta,
+      diveEnd,
+      rY,
+      barUpP,
+      // Below-home overshoot rides on top of the top/left formula (0 in all
+      // forward phases).
+      barShiftY: rY !== null && rY > 0 ? Math.round(rY) : 0,
+      clipBv:
+        phase === 'scan'
+          ? Math.max(0, Math.round(512 * barUpP - 22))
+          : phase === 'load' || phase === 'done' || phase === 'rdown' || phase === 'rup'
+            ? 9999
+            : 0,
+      laser:
+        phase === 'fade'
+          ? sp
+          : phase === 'scan' || phase === 'load' || phase === 'rdown' || phase === 'rup'
+            ? 1
+            : phase === 'done' || phase === 'rfade'
+              ? 1 - sp
+              : 0,
+      runOp: (phase === 'load' ? 1 : phase === 'done' ? 1 - sp : 0) * (o.skip ? 0 : 1),
+      // Mockup: inset(resClip) follows the bar's bottom edge as it sweeps down
+      // over the results (560 + barY + 60 - resTop with mainH 1180).
+      resClip:
+        phase === 'rdown' && rY !== null
+          ? Math.max(0, Math.round(mainH / 2 + 30 + rY - o.resTop))
+          : 0,
+      resOp: (phase === 'rdown' ? 1 : sp) * (1 - o.tsp),
+      // Under the native shell the results container is a transparent
+      // placeholder; sliding it drags the measured pane rect, so it stays put.
+      resY: phase === 'rdown' || o.native ? 0 : Math.round((1 - sp) * 16),
+      qAlpha: (phase === 'fade' ? 0.3 + 0.7 * sp : 1) * (1 - o.tsp),
+      homeOp: phase === 'rfade' ? sp : 1,
+      rowOp: phase === 'fade' ? 1 - sp : phase === 'rfade' ? sp : 1,
+    }
+  }
+
+  /** Start the clock for the phase that just entered state. Driven from
+   *  componentDidUpdate; starts from the `sp` the state carries so a phase
+   *  entered already finished (a restored tab, sp = 1) does not replay. */
+  syncSeq(prev: AppState) {
+    const seq = this.state.seq
+    if (!seq) {
+      if (this.sweepRaf) cancelAnimationFrame(this.sweepRaf)
+      this.sweepRaf = 0
+      this.seqPhase = ''
+      this.sweepSp = 0
+      this.applySweep()
+      return
+    }
+    if (seq.phase === this.seqPhase && prev.seq?.phase === seq.phase) return
+    if (seq.phase !== this.seqPhase) {
+      this.seqPhase = seq.phase
+      this.sweepMs =
+        seq.phase === 'scan' && seq.skip ? App.seqMs.scanSkip : (App.seqMs[seq.phase] ?? 0)
+      this.sweepSp = Math.max(0, Math.min(1, this.state.sp))
+      this.sweepT0 = Date.now() - this.sweepSp * this.sweepMs
+      if (this.sweepRaf) cancelAnimationFrame(this.sweepRaf)
+      this.sweepRaf = requestAnimationFrame(this.sweepLoop)
+    }
+  }
+
+  sweepLoop = () => {
+    if (!this.state.seq) return
+    this.sweepSp = this.sweepMs <= 0 ? 1 : Math.min(1, (Date.now() - this.sweepT0) / this.sweepMs)
+    this.applySweep()
+    if (this.sweepSp < 1) this.sweepRaf = requestAnimationFrame(this.sweepLoop)
+    else {
+      this.sweepRaf = 0
+      this.finishSweep()
+    }
+  }
+
+  /** Phase boundary: the side effects the tick used to run on the last frame,
+   *  then the next phase, in one commit. */
+  finishSweep() {
+    const s = this.state
+    const seq = s.seq
+    if (!seq) return
+    const ph = seq.phase
+    if (ph === 'fade') {
+      // Resolve the Web target at fade->scan (not scan->load) so the native
+      // pane is placed — hidden — at scan start and the page loads during the
+      // bar stretch, not after it.
+      const txt = seq.text.trim()
+      const target = resolveWebTarget(txt)
+      const up: any = {
+        webviewSrc: target.src,
+        webviewUrl: target.url,
+        seq: { ...seq, phase: 'scan' },
+        sp: 0,
+      }
+      // Stamp the resolved URL onto the active tab so switching away and back
+      // reuses it (the shell keeps the page alive) instead of re-searching.
+      up.tabs = s.tabs.map((t, idx) => (idx === s.ci ? { ...t, url: target.src } : t))
+      if (!s.cpriv) {
+        up.hist = [txt, ...s.hist.filter((h) => h !== txt)].slice(0, 8)
+        setTimeout(this.saveStorage, 100)
+      }
+      const curTab = s.tabs[s.ci]
+      if (curTab) {
+        this.liveShellTabs.add(curTab.id)
+        this.pushTabHistory(curTab.id, txt)
+      }
+      this.handleVideoDetected(txt)
+      this.setState(up)
+      return
+    }
+    if (ph === 'scan' || ph === 'load') {
+      const next = ph === 'scan' ? (seq.skip ? 'done' : 'load') : 'done'
+      this.setState({ seq: { ...seq, phase: next, t0: Date.now() }, sp: 0 })
+      return
+    }
+    if (ph === 'rdown') {
+      // Mockup clears the query when the bar finishes its dive; the native
+      // pane drops with the results container (syncBrowserPane).
+      this.setState({
+        seq: { ...seq, phase: 'rup' },
+        sp: 0,
+        q: '',
+        webviewSrc: '',
+        webviewUrl: '',
+        detectedVideo: null,
+      })
+      // Tab text is kept (mockup parity) — the strip stays on home with the
+      // query in the card; only the history cursor resets.
+      const curTab = s.tabs[s.ci]
+      if (curTab) {
+        const th = this.tabHistories[curTab.id]
+        this.tabHistories[curTab.id] = { stack: th ? th.stack : [], index: -1 }
+      }
+      return
+    }
+    if (ph === 'rup') {
+      this.setState({ seq: { ...seq, phase: 'rfade' }, sp: 0 })
+      return
+    }
+    if (ph === 'rfade') {
+      this.setState({ seq: null, sp: 0, q: '' })
+      return
+    }
+    // `done` is terminal — the pane is up and the bar is parked in the dock.
+  }
+
+  /** Push the current sweep frame to the DOM. These are the nodes whose values
+   *  change every frame; everything else in the sweep is a phase constant and
+   *  still renders normally. */
+  applySweep() {
+    const s = this.state
+    const ph = s.seq ? s.seq.phase : ''
+    const sp = this.sweepSp
+    const v = this.sweepCalc(ph, sp, {
+      mainH: s.mainH,
+      skip: !!s.seq?.skip,
+      webviewSrc: s.webviewSrc,
+      tsp: s.tsp,
+      native: hasNativeShell(),
+      resTop: 164,
+    })
+    const bar = this.barWrapRef.current
+    if (bar) {
+      bar.style.left = `${Math.round(180 * v.barUpP)}px`
+      bar.style.right = `${Math.round(152 * v.barUpP)}px`
+      bar.style.top = `calc(${(1 - v.barUpP) * 50}% + ${Math.round(-30 + 78 * v.barUpP)}px)`
+      bar.style.transform = v.barShiftY ? `translateY(${v.barShiftY}px)` : ''
+    }
+    const inner = this.barInnerRef.current
+    if (inner) {
+      inner.style.maxWidth = `${Math.round(s.barW.home + (s.barW.dock - s.barW.home) * v.barUpP)}px`
+    }
+    const laser = this.laserRef.current
+    if (laser) laser.style.opacity = v.laser.toFixed(3)
+    const runner = this.runnerRef.current
+    if (runner) {
+      runner.style.opacity = v.runOp.toFixed(3)
+      if (v.runOp > 0) {
+        const P = 1074.5
+        const tt = s.seq?.t0 ? (Date.now() - s.seq.t0) / 1000 : 0
+        const head = (tt * 0.8 * P) % P
+        const kk = 1 + 0.5 * Math.sin(tt * 5.2)
+        const rects = runner.querySelectorAll('rect')
+        const lens = [60, 130, 220, 340, 480]
+        for (let i = 0; i < rects.length && i < lens.length; i++) {
+          const len = Math.min(P - 10, lens[i] * kk)
+          const off = ((((len - head) % P) + P) % P).toFixed(1)
+          rects[i].setAttribute('stroke-dasharray', `${len.toFixed(1)} ${(P - len).toFixed(1)}`)
+          rects[i].setAttribute('stroke-dashoffset', off)
+        }
+      }
+    }
+    const home = this.homeRef.current
+    if (home) {
+      home.style.opacity = v.homeOp.toFixed(3)
+      home.style.clipPath = `inset(0 0 ${v.clipBv}px 0)`
+      ;(home.style as any).webkitClipPath = `inset(0 0 ${v.clipBv}px 0)`
+    }
+    const res = this.resultsRef.current
+    if (res) {
+      res.style.opacity = (hasNativeShell() && ph === 'scan' ? 0 : v.resOp).toFixed(3)
+      res.style.transform = `translateY(${v.resY}px)`
+      res.style.clipPath = `inset(${v.resClip}px 0 0 0)`
+      ;(res.style as any).webkitClipPath = `inset(${v.resClip}px 0 0 0)`
+    }
+    // Progressive "typing" of the query into the box during `fade`. Written
+    // straight to the input: routing it through state re-rendered the screen
+    // every frame. The last write lands on the full text, so the controlled
+    // input's value is consistent again when React takes over.
+    const inp = this.qInputRef.current
+    if (inp && ph === 'fade' && s.seq && !s.searchFocused) {
+      inp.value = s.seq.text.slice(0, Math.ceil(sp * s.seq.text.length))
+    }
+    if (inp) inp.style.color = `rgba(232,234,240,${v.qAlpha.toFixed(3)})`
+  }
+
   sheetRef = React.createRef<HTMLElement>()
   sheetSyncTimer: number | null = null
 
@@ -1251,14 +1528,6 @@ export default class App extends React.Component<{}, AppState> {
     const pumpTick = () => {
       const s = this.state
       const up: Partial<AppState> = {}
-      // Time-based progression: a heavy page (YouTube) can starve this
-      // WebView's main thread for hundreds of ms per tick — fixed +0.0x
-      // increments then crawl and the rdown wipe parks the pane mid-screen
-      // ("under the center"). Advance by elapsed time so the sweep keeps
-      // wall-clock pace no matter the jank (dt clamped to 3 ticks).
-      const now = Date.now()
-      const dt = Math.min(90, now - (this.lastTickAt || now))
-      this.lastTickAt = now
       // The add-favorite modal commits its favorite once its close transition
       // has finished (this used to be the `mp` interpolator's last tick).
       if (!s.adding && !s.fadeOut && this.pending && s.mp === 0) {
@@ -1282,88 +1551,9 @@ export default class App extends React.Component<{}, AppState> {
           this.act.fx = 0
         }
       }
-      if (s.seq) {
-        if (s.seq.phase === 'fade') {
-          const p = Math.min(1, s.sp + dt / 667)
-          up.sp = p
-          if (p === 1) {
-            // Resolve the Web target at fade->scan (not scan->load) so the
-            // native pane is placed — hidden — at scan start and the page
-            // loads during the bar stretch, not after it.
-            const txt = s.seq.text.trim()
-            const target = resolveWebTarget(txt)
-            up.webviewSrc = target.src
-            up.webviewUrl = target.url
-            // Stamp the resolved URL onto the active tab so switching away
-            // and back reuses it (the shell keeps the page alive) instead of
-            // re-running the search.
-            up.tabs = s.tabs.map((t, idx) => (idx === s.ci ? { ...t, url: target.src } : t))
-            if (!s.cpriv) {
-              up.hist = [txt, ...s.hist.filter((h) => h !== txt)].slice(0, 8)
-              setTimeout(this.saveStorage, 100)
-            }
-            const curTab = s.tabs[s.ci]
-            if (curTab) {
-              this.liveShellTabs.add(curTab.id)
-              this.pushTabHistory(curTab.id, txt)
-            }
-            this.handleVideoDetected(txt)
-            up.seq = { ...s.seq, phase: 'scan' }
-            up.sp = 0
-          }
-        } else if (s.seq.phase === 'scan') {
-          const p = Math.min(1, s.sp + dt / (s.seq.skip ? 750 : 1200))
-          up.sp = p
-          if (p === 1) {
-            up.seq = { ...s.seq, phase: s.seq.skip ? 'done' : 'load', t0: Date.now() }
-            up.sp = 0
-          }
-        } else if (s.seq.phase === 'load') {
-          const p = Math.min(1, s.sp + dt / 750)
-          up.sp = p
-          if (p === 1) {
-            up.seq = { ...s.seq, phase: 'done' }
-            up.sp = 0
-          }
-        } else if (s.seq.phase === 'done' && s.sp < 1) {
-          up.sp = Math.min(1, s.sp + dt / 429)
-        } else if (s.seq.phase === 'rdown') {
-          const p = Math.min(1, s.sp + dt / 750)
-          up.sp = p
-          if (p === 1) {
-            up.seq = { ...s.seq, phase: 'rup' }
-            up.sp = 0
-            // Mockup clears the query when the bar finishes its dive; the
-            // native pane drops with the results container (syncBrowserPane).
-            up.q = ''
-            up.webviewSrc = ''
-            up.webviewUrl = ''
-            up.detectedVideo = null
-            // Tab text is kept (mockup parity) — the strip stays on home with
-            // the query in the card; only the history cursor resets.
-            const curTab = s.tabs[s.ci]
-            if (curTab) {
-              const th = this.tabHistories[curTab.id]
-              this.tabHistories[curTab.id] = { stack: th ? th.stack : [], index: -1 }
-            }
-          }
-        } else if (s.seq.phase === 'rup') {
-          const p = Math.min(1, s.sp + dt / 667)
-          up.sp = p
-          if (p === 1) {
-            up.seq = { ...s.seq, phase: 'rfade' }
-            up.sp = 0
-          }
-        } else if (s.seq.phase === 'rfade') {
-          const p = Math.min(1, s.sp + dt / 375)
-          up.sp = p
-          if (p === 1) {
-            up.seq = null
-            up.sp = 0
-            up.q = ''
-          }
-        }
-      }
+      // Phase progression lives in syncSeq/sweepLoop/finishSweep now: the tick
+      // used to advance `sp` here, which re-rendered the whole screen ~30x a
+      // second for the length of every search.
       const idle = (k: string) => !this.dr[k] && Date.now() - (this.act[k] || 0) > 1800
       const favBusy = this.hold || s.adding || s.mp > 0 || s.gp < 1
       let marqueeMoved = false
@@ -1379,52 +1569,29 @@ export default class App extends React.Component<{}, AppState> {
           marqueeMoved = true
         }
       }
-      if (s.nph) {
-        if (s.nph === 'slide') {
-          const p = Math.min(1, s.npp + 0.085)
-          up.npp = p
-          if (p === 1) {
-            up.nph = 'hold'
-            up.npp = 0
-          }
-        } else if (s.nph === 'hold') {
-          const p = Math.min(1, s.npp + 0.08)
-          up.npp = p
-          if (p === 1) {
-            up.nph = 'out'
-            up.npp = 0
-            const f = this.afterNew
-            this.afterNew = null
-            if (f) f()
-          }
-        } else if (s.nph === 'out') {
-          const p = Math.min(1, s.npp + 0.1)
-          up.npp = p
-          if (p === 1) {
-            up.nph = ''
-            up.npp = 0
-          }
-        }
-      }
+      // New-tab pill morph: timers (see newTab()). The tick used to count
+      // npp per frame, which re-rendered the screen ~20x for a single +.
       {
-        const ap = (v: number, t: number, u: number, d: number) =>
-          t > v ? Math.min(t, v + u) : Math.max(t, v - d)
-        const strip = s.tabs.some((t) => !!t.text) && s.screen === 'browse'
+        // The strip is up when there is something to switch between: more than
+        // one tab, or a tab with a page in it. It used to require a non-empty
+        // tab title, so tapping "+" on a fresh start page slid a pill out and
+        // then hid the whole strip the moment the new tab landed — the tab was
+        // there, you just couldn't see it until you opened the switcher.
+        const strip =
+          s.screen === 'browse' && (s.tabs.length > 1 || s.tabs.some((t) => !!t.text))
         const topT = strip && (!s.seq || s.seq.phase === 'rfade') ? 1 : 0
         const underT = strip && s.seq && s.seq.phase === 'done' ? 1 : 0
-        const npa = ap(s.pa, topT, 0.07, 0.14)
-        const npb = ap(s.pb, underT, 0.035, 0.12)
-        if (npa !== s.pa) up.pa = npa
-        if (npb !== s.pb) up.pb = npb
-        if (this.lastN !== undefined && s.tabs.length > this.lastN) this.sfGo = true
-        this.lastN = s.tabs.length
-        if (this.sfGo && !this.dr.sf) {
-          const nf = s.sf + (1 - s.sf) * 0.15
-          if (1 - nf < 0.004) {
-            up.sf = 1
-            this.sfGo = false
-          } else up.sf = nf
+        // Binary now: both rows animate with a CSS opacity transition, so the
+        // tick only has to flip the endpoint once. Interpolating here was a
+        // setState (full re-render) on every frame of every search.
+        if (s.pa !== topT) up.pa = topT
+        if (s.pb !== underT) up.pb = underT
+        // A new tab scrolls the strip to its end; the pills' CSS `left`
+        // transition carries them there.
+        if (this.lastN !== undefined && s.tabs.length > this.lastN && !this.dr.sf) {
+          if (s.sf !== 1) up.sf = 1
         }
+        this.lastN = s.tabs.length
       }
       if (s.tsph) {
         if (s.tsph === 'out') {
@@ -1451,37 +1618,13 @@ export default class App extends React.Component<{}, AppState> {
         // opacity/transform), so there is no per-frame layout pass here any
         // more. `vf` only exists to keep the marquee's own timing honest.
       }
-      if (s.nz) {
-        if (s.nzph === 'zoom') {
-          const p = Math.min(1, s.nzp + 0.045)
-          up.nzp = p
-          if (p === 1) {
-            up.nzph = 'fade'
-            up.sw = false
-            Object.assign(up, s.nz.base)
-          }
-        } else if (s.nzph === 'fade') {
-          const f = Math.min(1, s.nzf + 0.02)
-          up.nzf = f
-          if (f === 1) {
-            up.nz = null
-            up.nzph = ''
-            up.nzp = 0
-            up.nzf = 0
-          }
-        }
-      }
+      // New-tab zoom overlay: driven by timers in addFromSw(); its geometry and
+      // fade are CSS transitions.
       const hv = s.screen === 'browse' && !s.seq && !s.sw && !s.adding
       if (!hv && s.hm) up.hm = false
       if (s.tm && s.sw) up.tm = false
       if (!s.tm && s.tmc) up.tmc = false
       if (!s.sw && s.pm) up.pm = false
-      if (s.pm && s.pmp < 1) up.pmp = Math.min(1, s.pmp + 0.14)
-      else if (!s.pm && s.pmp > 0) up.pmp = Math.max(0, s.pmp - 0.14)
-      if (s.tm && s.tmp < 1) up.tmp = Math.min(1, s.tmp + 0.14)
-      else if (!s.tm && s.tmp > 0) up.tmp = Math.max(0, s.tmp - 0.14)
-      if (s.hm && s.hmp < 1) up.hmp = Math.min(1, s.hmp + 0.14)
-      else if (!s.hm && s.hmp > 0) up.hmp = Math.max(0, s.hmp - 0.14)
       {
         // Mockup: house icon stays through rdown/rup, morphs back to the
         // hamburger during rfade (hT only flips on home / rfade).
@@ -1513,6 +1656,8 @@ export default class App extends React.Component<{}, AppState> {
 
   componentDidUpdate(_prevProps: {}, prevState: AppState) {
     this.syncFades(prevState)
+    // Phase clock + per-frame sweep writer (see sweepCalc/applySweep).
+    this.syncSeq(prevState)
     const prevPhase = prevState.seq?.phase ?? 'none'
     const phase = this.state.seq?.phase ?? 'none'
     if (prevPhase !== phase) {
@@ -1592,6 +1737,7 @@ export default class App extends React.Component<{}, AppState> {
     if (this.unsubNav) this.unsubNav()
     clearInterval(this.t)
     if (this.tickRaf) cancelAnimationFrame(this.tickRaf)
+    if (this.sweepRaf) cancelAnimationFrame(this.sweepRaf)
     window.removeEventListener('resize', this.handleResize)
     window.removeEventListener('orientationchange', this.handleResize)
     window.removeEventListener('message', this.handleMessage)
@@ -2051,56 +2197,34 @@ export default class App extends React.Component<{}, AppState> {
     const ez = (x: number) => 1 - Math.pow(1 - x, 3)
     const sq = s.seq
     const ph = sq ? sq.phase : ''
-    const mine = (key: string) =>
-      sq && sq.key === key ? (ph === 'fade' ? 1 - s.sp : ph === 'rfade' ? s.sp : 0) : 1
     const start = (key: string, text: string, row: string) => () => {
       if (s.seq || (this.mv[row] || 0) > 6) return
       debugLog(`start "${text}" | tabs=${s.tabs.length} ci=${s.ci}`)
       this.setState({ seq: { key, text, phase: 'fade' }, sp: 0, q: text, tabs: this.tabTextPatch(s.tabs, s.ci, text) })
     }
-    const eio = (x: number) => (x < 0.5 ? 4 * x * x * x : 1 - Math.pow(-2 * x + 2, 3) / 2)
-    // Reverse-sweep geometry (mockup barY, scaled to our measured content
-    // height; mockup main is 1180 tall so its 512/520 become these):
-    //   rdown: dock (-dockDelta) -> home (0) -> dive below it (+diveEnd)
-    //   rup:   dive end -> home;  rfade: parked at home
-    const mainH = s.mainH || 1180
-    const dockDelta = mainH / 2 - 78
-    const diveEnd = mainH / 2 - 70
-    const rY =
-      ph === 'rdown'
-        ? -dockDelta + (dockDelta + diveEnd) * eio(s.sp)
-        : ph === 'rup'
-          ? diveEnd * (1 - eio(s.sp))
-          : ph === 'rfade'
-            ? 0
-            : null
-    const barUpP =
-      ph === 'scan'
-        ? eio(s.sp)
-        : ph === 'load' || ph === 'done'
-          ? 1
-          : rY !== null
-            ? Math.max(0, Math.min(1, -rY / dockDelta))
-            : (s.webviewSrc && ph !== 'rfade')
-              ? 1
-              : 0
+    // Sweep frame. `sweepSp` is the instance's live per-frame progress; render
+    // reads it too so a re-render mid-phase lands on the same value the
+    // imperative writer is painting (no snap-back when the native pane reports
+    // navigation during a sweep).
+    const sv = this.sweepCalc(ph, this.sweepSp, {
+      mainH: s.mainH,
+      skip: !!sq?.skip,
+      webviewSrc: s.webviewSrc,
+      tsp: s.tsp,
+      native: hasNativeShell(),
+      resTop: s.tabs.length ? 164 : 140,
+    })
+    const barUpP = sv.barUpP
     const barWp = barUpP
-    // Below-home overshoot rides on top of the top/left formula (0 in all
-    // forward phases — the banned positioning stays untouched).
-    const barShiftY = rY !== null && rY > 0 ? Math.round(rY) : 0
-    const clipBv =
-      ph === 'scan'
-        ? Math.max(0, Math.round(512 * barUpP - 22))
-        : ph === 'load' || ph === 'done' || ph === 'rdown' || ph === 'rup'
-          ? 9999
-          : 0
+    const barShiftY = sv.barShiftY
+    const clipBv = sv.clipBv
 
     const favView = s.favs.map((f) => {
       const g = f.label === s.newId && s.gp < 1 ? ez(s.gp) : 1
       return {
         ...f,
         w: Math.round(120 * g),
-        o: g * mine('fav:' + f.label),
+        o: g,
         open: start('fav:' + f.label, f.url || f.label, 'fx'),
       }
     })
@@ -2117,16 +2241,9 @@ export default class App extends React.Component<{}, AppState> {
         op: [1, 0.8, 0.55, 0.35, 0.2][i],
       }
     })
-    const laser =
-      ph === 'fade'
-        ? s.sp
-        : ph === 'scan' || ph === 'load' || ph === 'rdown' || ph === 'rup'
-          ? 1
-          : ph === 'done' || ph === 'rfade'
-            ? 1 - s.sp
-            : 0
+    const laser = sv.laser
     const runner = ph === 'load' || ph === 'done'
-    const runOp = (ph === 'load' ? 1 : ph === 'done' ? 1 - s.sp : 0) * (sq && sq.skip ? 0 : 1)
+    const runOp = sv.runOp
     const loading = ph === 'load'
     const status = sq ? 'Looking up ' + sq.text.slice(0, 40) + '…' : ''
     const isReverse = ph === 'rdown' || ph === 'rup' || ph === 'rfade'
@@ -2145,19 +2262,18 @@ export default class App extends React.Component<{}, AppState> {
     } else if (isBarUp) {
       qText = activeDomain
     } else if (sq && ph === 'fade') {
-      qText = sq.text.slice(0, Math.ceil(s.sp * sq.text.length))
+      // The `fade` typing effect is also painted by applySweep() straight to the
+      // input; this keeps the controlled value in sync without routing per-frame
+      // progress through state.
+      qText = sq.text.slice(0, Math.ceil(this.sweepSp * sq.text.length))
     }
-    const qAlpha = (ph === 'fade' ? 0.3 + 0.7 * s.sp : 1) * (1 - s.tsp)
-    // Clear (X) button: only when the box holds text — focused shows s.q,
+    // The (X) button: only when the box holds text — focused shows s.q,
     // unfocused home shows the query; on a page (bar up, unfocused) it's
     // hidden because the refresh button lives there instead.
     const xOn = Boolean(s.searchFocused ? s.q : (isBarUp ? '' : s.q))
     const isHomeNow = s.screen === 'browse' && !s.webviewSrc && (!s.seq || s.seq.phase === 'rfade')
     const resTop = s.tabs.length ? 164 : 140
-    // Mockup: inset(resClip) follows the bar's bottom edge as it sweeps down
-    // over the results (560 + barY + 60 - resTop with mainH 1180).
-    const resClip =
-      ph === 'rdown' && rY !== null ? Math.max(0, Math.round(mainH / 2 + 30 + rY - resTop)) : 0
+    const resClip = sv.resClip
 
     const curTab = s.tabs[s.ci]
     const curHist = curTab ? this.tabHistories[curTab.id] : undefined
@@ -2179,14 +2295,16 @@ export default class App extends React.Component<{}, AppState> {
         // pane can be placed while the bar stretches. Pure web keeps the
         // mockup timing (results appear at `load`).
         (ph === 'scan' && hasNativeShell()) ||
-        (ph === 'rdown' && (1 - s.sp) > 0.01))
+        // Mounted for the whole reverse dive; its clip hides it as the bar
+        // sweeps over it.
+        ph === 'rdown')
     )
-    const resOp = (ph === 'rdown' ? 1 : s.sp) * (1 - s.tsp)
+    const resOp = sv.resOp
     // Under the native shell the results container is a transparent placeholder
     // (real content is the native WebView above it). Skip its slide-in — the
     // moving transform drags browserSlotRef's measured rect 1px/tick and makes
     // the native pane jitter. Keep it for the pure-web demo.
-    const resY = ph === 'rdown' || hasNativeShell() ? 0 : Math.round((1 - s.sp) * 16)
+    const resY = sv.resY
     const resTitle = sq ? sq.text : s.q || 'Web Search'
 
     const pageUp = !!sq && (ph === 'load' || ph === 'done')
@@ -2400,24 +2518,41 @@ export default class App extends React.Component<{}, AppState> {
         q: '',
         screen: 'browse' as const,
       }
-      this.setState({ nz: { ...r, base }, nzph: 'zoom', nzp: 0, nzf: 0 })
+      this.setState({ nz: { ...r, base }, nzph: 'in', nzp: 0, nzf: 0 }, () => {
+        // Mounted at the card's rect. Flush the style so the browser has that
+        // as the transition's start value, then let CSS fly it to full screen.
+        void document.body.offsetHeight
+        this.setState({ nzph: 'zoom' } as any)
+      })
+      // Zoom 660ms -> fade the page in behind it (1.5s) -> gone.
+      window.setTimeout(() => {
+        this.setState({ nzph: 'fade', sw: false, ...base } as any)
+      }, 700)
+      window.setTimeout(() => {
+        this.setState({ nz: null, nzph: '' } as any)
+      }, 700 + 1500)
     }
 
-    const nzz = s.nz ? (s.nzph === 'zoom' ? eio(s.nzp) : 1) : 0
+    const nzTarget = s.nzph !== 'in' && s.nzph !== ''
     const nzStyle: React.CSSProperties = !s.nz
       ? { display: 'none' }
       : {
           position: 'absolute',
-          left: Number((s.nz.x * (1 - nzz)).toFixed(1)),
-          top: Number((s.nz.y * (1 - nzz)).toFixed(1)),
-          width: Number((s.nz.w + ((s.vw || 820) - s.nz.w) * nzz).toFixed(1)),
-          height: Number((s.nz.h + ((s.vh || 1180) - s.nz.h) * nzz).toFixed(1)),
+          left: nzTarget ? 0 : Number(s.nz.x.toFixed(1)),
+          top: nzTarget ? 0 : Number(s.nz.y.toFixed(1)),
+          width: nzTarget ? (s.vw || 820) : Number(s.nz.w.toFixed(1)),
+          height: nzTarget ? (s.vh || 1180) : Number(s.nz.h.toFixed(1)),
           boxSizing: 'border-box',
-          borderRadius: Math.round(20 * (1 - nzz)),
+          borderRadius: nzTarget ? 0 : 20,
           background: '#0e0f14',
-          border: `2px dashed rgba(74,80,104,${(1 - nzz).toFixed(2)})`,
-          opacity: Number((s.nzph === 'fade' ? 1 - s.nzf : 1).toFixed(3)),
-          pointerEvents: s.nzph === 'zoom' ? 'auto' : 'none',
+          border: `2px dashed rgba(74,80,104,${nzTarget ? 0 : 1})`,
+          opacity: s.nzph === 'fade' ? 0 : 1,
+          // Geometry flies out on the way in; only opacity moves on the way out.
+          transition:
+            s.nzph === 'fade'
+              ? 'opacity 1.5s linear'
+              : 'left .66s cubic-bezier(.65,0,.35,1), top .66s cubic-bezier(.65,0,.35,1), width .66s cubic-bezier(.65,0,.35,1), height .66s cubic-bezier(.65,0,.35,1), border-radius .66s cubic-bezier(.65,0,.35,1), border-color .4s ease',
+          pointerEvents: s.nzph === 'fade' ? 'none' : 'auto',
           display: 'flex',
           alignItems: 'center',
           justifyContent: 'center',
@@ -2495,18 +2630,27 @@ export default class App extends React.Component<{}, AppState> {
         return
       }
       if (s.nph || allTabs.length >= 10) return
-      this.sfGo = true
       debugLog(`newTab() priv=${pr} | tabs=${allTabs.length}`)
       // Mockup: the + morphs into a sliding pill; from a page the home sweep
-      // runs behind it and doNewTab lands when the pill arrives.
-      this.afterNew = () => doNewTab(pr)
-      this.setState({
-        nph: 'slide' as const,
-        npp: 0,
-        ...(pageUp && s.screen === 'browse'
-          ? { seq: { ...sq!, phase: 'rdown' as const }, sp: 0 }
-          : {}),
-      } as any)
+      // runs behind it and doNewTab lands when the pill arrives. The geometry
+      // is a CSS transition now: mount at `in` (pill parked on the + button),
+      // flush the painted frame, then flip to `slide` so the browser has a
+      // start value to animate from.
+      this.setState(
+        {
+          nph: 'in' as const,
+          ...(pageUp && s.screen === 'browse'
+            ? { seq: { ...sq!, phase: 'rdown' as const }, sp: 0 }
+            : {}),
+        } as any,
+        () => {
+          void document.body.offsetHeight
+          this.setState({ nph: 'slide' } as any)
+        },
+      )
+      window.setTimeout(() => doNewTab(pr), 750)
+      window.setTimeout(() => this.setState({ nph: 'out' } as any), 750)
+      window.setTimeout(() => this.setState({ nph: '' } as any), 1050)
     }
 
     const doNewTab = (pr: boolean) => {
@@ -2558,7 +2702,7 @@ export default class App extends React.Component<{}, AppState> {
     )
 
     const nT = allTabs.length
-    const pend = s.nph === 'slide' || s.nph === 'hold'
+    const pend = s.nph === 'slide'
     const nL = nT + (pend ? 1 : 0)
     const nEnd = nL
     const lbl = (t: string, pv?: boolean) => t || (pv ? 'Private' : 'New tab')
@@ -2577,7 +2721,9 @@ export default class App extends React.Component<{}, AppState> {
             switchToTab(i)
           }
 
-    const curMix = s.nph === 'slide' ? 1 - Math.min(1, s.npp / 0.35) : s.nph === 'hold' ? 0 : 1
+    // Binary: the current pill's purple fades out as the + morphs (CSS
+    // transition on background/color below), so this only says which end.
+    const curMix = s.nph && s.nph !== 'out' ? 0 : 1
     const mixc = (a: number[], b: number[], m: number) =>
       a.map((v, idx) => Math.round(b[idx] + (v - b[idx]) * m)).join(',')
     const pillCol = (cur: boolean) => {
@@ -2662,16 +2808,12 @@ export default class App extends React.Component<{}, AppState> {
           })
         : []
 
-    const dly = nT > 1 ? 0.5 / (nT - 1) : 0
     const pillsUnder =
       allTabs.length > 1 || (allTabs.length === 1 && !!allTabs[0].text)
         ? titles.map((title, i) => {
             const cur = i === activeIndex
-            const o =
-              Math.max(0, Math.min(1, (s.pb - i * dly) / 0.5)) *
-              (1 - s.swp) *
-              (1 - s.cax) *
-              (cur && s.cl && s.cl.id === 'cur' ? 1 - s.cf : 1)
+            // Binary — the stagger is a per-pill transition-delay now (below).
+            const o = s.pb * (1 - s.swp) * (1 - s.cax) * (cur && s.cl && s.cl.id === 'cur' ? 1 - s.cf : 1)
             const cols = pillCol(cur)
             return {
               title,
@@ -2701,8 +2843,10 @@ export default class App extends React.Component<{}, AppState> {
                     .join(',') || 'none',
                 pointerEvents: o > 0.5 ? ('auto' as const) : ('none' as const),
                 opacity: Number(o.toFixed(3)),
-                transition:
-                  'left 0.32s cubic-bezier(0.16, 1, 0.3, 1), width 0.32s cubic-bezier(0.16, 1, 0.3, 1), background 0.2s ease, color 0.2s ease, opacity 0.2s ease',
+                // The staggered reveal used to be interpolated by the tick
+                // (`pb - i*dly`); now each pill's fade carries its own delay so
+                // the browser does it on the compositor.
+                transition: `left 0.32s cubic-bezier(0.16, 1, 0.3, 1), width 0.32s cubic-bezier(0.16, 1, 0.3, 1), background 0.2s ease, color 0.2s ease, opacity 0.35s ease ${Math.round(i * (nT > 1 ? 435 / (nT - 1) : 0))}ms`,
                 willChange: 'left, width',
               },
               go: goPill(i),
@@ -2717,7 +2861,6 @@ export default class App extends React.Component<{}, AppState> {
       this.dr.sf = true
       this.mv.sf = 0
       this.lxs.sf = e.clientX
-      this.sfGo = false
     }
     const sMove = (e: React.PointerEvent) => {
       if (!this.dr.sf) return
@@ -2739,16 +2882,19 @@ export default class App extends React.Component<{}, AppState> {
       }
     }
     const sWheel = (e: React.WheelEvent) => {
-      this.sfGo = false
       this.setState({
         sf: Math.max(0, Math.min(1, this.state.sf + (e.deltaX || e.deltaY || 0) / rgMax)),
       })
     }
-    const npz = s.nph === 'slide' ? eio(s.npp) : s.nph ? 1 : 0
+    // Binary: the pill's geometry/colour and the label are CSS transitions
+    // (see npStyle), so `npz` only says which end of the morph we're at. The
+    // mount frame (`in`) is the + button's own footprint.
+    const npz = s.nph && s.nph !== 'in' ? 1 : 0
+    const npT = 'cubic-bezier(.32,1,.3,1)'
     const gE = this.geo(nEnd, 112, 148, 8, 64)
     const endL = gE.base + (nEnd - 1) * gE.pitch - (gE.over ? gE.range : 0)
     const endW = gE.w
-    const plusFrac = Math.max(0, Math.min(1, (npz - 0.3) / 0.6))
+    const plusFrac = npz
     // The + button's left edge (right:20, 126px cluster) at the live width —
     // mockup hard-codes 674 for its 820 viewport.
     const plusX = (s.vw || 820) - 146
@@ -2761,14 +2907,17 @@ export default class App extends React.Component<{}, AppState> {
       height: Number((60 - 16 * npz).toFixed(1)),
       boxSizing: 'border-box',
       borderRadius: Number((30 - 8 * npz).toFixed(1)),
-      background: `rgba(124,92,255,${npz.toFixed(3)})`,
-      color: npz > 0.3 ? '#fff' : '#e8eaf0',
+      background: `rgba(124,92,255,${npz})`,
+      color: npz ? '#fff' : '#e8eaf0',
       display: 'flex',
       alignItems: 'center',
       justifyContent: 'center',
       overflow: 'hidden',
       pointerEvents: 'none',
-      boxShadow: `0 8px 24px rgba(0,0,0,${(0.4 * npz).toFixed(2)})`,
+      boxShadow: `0 8px 24px rgba(0,0,0,${0.4 * npz})`,
+      opacity: s.nph === 'out' ? 0 : 1,
+      transition: `left .34s ${npT}, top .34s ${npT}, width .34s ${npT}, height .34s ${npT}, border-radius .34s ${npT}, background .18s ease, box-shadow .18s ease, color .18s ease, opacity .3s ease`,
+      willChange: 'left, width, height',
     }
 
     const npLabel: React.CSSProperties = {
@@ -2777,10 +2926,11 @@ export default class App extends React.Component<{}, AppState> {
       whiteSpace: 'nowrap',
       overflow: 'hidden',
       textOverflow: 'ellipsis',
-      width: Math.round(Math.max(0, endW - 28) * Math.min(1, npz * 1.2)),
+      width: Math.round(Math.max(0, endW - 28) * npz),
       textAlign: 'center',
       marginLeft: Math.round(8 * (1 - plusFrac)),
-      opacity: Number(Math.max(0, Math.min(1, (npz - 0.5) * 2)).toFixed(2)),
+      opacity: npz,
+      transition: `width .3s ${npT}, margin .3s ${npT}, opacity .2s ease`,
     }
     const npIc = Math.round(34 * (1 - plusFrac))
 
@@ -2883,21 +3033,25 @@ export default class App extends React.Component<{}, AppState> {
                 {/* 1. BROWSE SCREEN */}
                 {s.screen === 'browse' && (
                   <div style={{ position: 'relative', height: '100%' }}>
-                    {/* Header + Favorites / Recents stack */}
+                    {/* Favorites / Recents stack — sits BELOW the search bar.
+                        The bar is parked at 50% - 30px (60px tall), so 46px
+                        leaves the gap this block used to have above the bar.
+                        It was anchored with `bottom`, which put it above. */}
                     <div
                       style={{
                         position: 'absolute',
                         left: 0,
                         right: 0,
-                        bottom: 'calc(50% + 52px)',
+                        top: 'calc(50% + 46px)',
                         display: 'flex',
                         flexDirection: 'column',
                         alignItems: 'center',
                         gap: 32,
                         clipPath: `inset(0 0 ${clipBv}px 0)`,
-                        opacity: ph === 'rfade' ? s.sp : 1,
+                        opacity: sv.homeOp,
                         pointerEvents: sq ? 'none' : 'auto',
                       }}
+                      ref={this.homeRef}
                     >
                       <div style={{ position: 'relative', width: '100%', maxWidth: 560 }}>
                         <div
@@ -3117,7 +3271,9 @@ export default class App extends React.Component<{}, AppState> {
                                       key={`r1-${idx}`}
                                       onClick={start('rec:' + t, t, 'rx')}
                                       style={{
-                                        opacity: mine('rec:' + t),
+                                        // The rows' fade in/out is the home
+                                        // stack's opacity (applySweep owns it).
+                                        opacity: 1,
                                         width: 120,
                                         flex: 'none',
                                         minHeight: 96,
@@ -3167,7 +3323,7 @@ export default class App extends React.Component<{}, AppState> {
                                         key={`r2-${idx}`}
                                         onClick={start('rec:' + q, q, 'rx')}
                                         style={{
-                                          opacity: mine('rec:' + q),
+                                          opacity: 1,
                                           width: 120,
                                           flex: 'none',
                                           minHeight: 96,
@@ -3275,6 +3431,7 @@ export default class App extends React.Component<{}, AppState> {
                       }}
                     >
                       <div
+                        ref={this.barInnerRef}
                         style={{
                           position: 'relative',
                           width: '100%',
@@ -3283,6 +3440,7 @@ export default class App extends React.Component<{}, AppState> {
                         }}
                       >
                         <div
+                          ref={this.laserRef}
                           style={{
                             position: 'absolute',
                             left: -5,
@@ -3299,6 +3457,7 @@ export default class App extends React.Component<{}, AppState> {
                         />
                         {runner && (
                           <svg
+                            ref={this.runnerRef}
                             viewBox="0 0 502 70"
                             preserveAspectRatio="none"
                             fill="none"
@@ -3450,7 +3609,9 @@ export default class App extends React.Component<{}, AppState> {
                             borderRadius: 30,
                             border: 0,
                             background: '#1d2029',
-                            color: `rgba(232,234,240,${qAlpha})`,
+                            // Text colour during `fade` is written by
+                            // applySweep() (per-frame, no re-render).
+                            color: '#e8eaf0',
                             fontSize: 17,
                             fontFamily: 'inherit',
                             padding: xOn ? '0 58px 0 58px' : '0 24px 0 58px',
@@ -3524,6 +3685,7 @@ export default class App extends React.Component<{}, AppState> {
 
                     {showResults && (
                       <div
+                        ref={this.resultsRef}
                         style={{
                           position: 'absolute',
                           left: 0,
@@ -4999,9 +5161,8 @@ export default class App extends React.Component<{}, AppState> {
                         display: 'flex',
                         alignItems: 'center',
                         justifyContent: 'center',
-                        opacity:
-                          (allTabs.length >= 10 ? 0.4 : 1) *
-                          (s.nph === 'slide' ? Math.max(0, Math.min(1, (s.npp - 0.55) / 0.4)) : 1),
+                        opacity: (allTabs.length >= 10 ? 0.4 : 1) * (s.nph ? 0 : 1),
+                        transition: 'opacity 0.18s ease',
                         filter: 'drop-shadow(0 2px 6px rgba(0,0,0,.8))',
                       }}
                     >
@@ -6266,7 +6427,7 @@ export default class App extends React.Component<{}, AppState> {
               {/* Animated Zoom New Tab View */}
               {s.nz && (
                 <div style={nzStyle}>
-                  <span style={{ opacity: Number(Math.max(0, 1 - nzz * 2.5).toFixed(2)), lineHeight: 1 }}>+</span>
+                  <span style={{ opacity: nzTarget ? 0 : 1, lineHeight: 1, transition: 'opacity .25s ease' }}>+</span>
                 </div>
               )}
 
