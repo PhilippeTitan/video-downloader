@@ -1,6 +1,7 @@
 ﻿#import "BrowserViewController.h"
 #import "AppDelegate.h"
 #import <QuartzCore/QuartzCore.h>
+#import <AVFoundation/AVFoundation.h>
 #import <sys/socket.h>
 #import <sys/time.h>
 #import <unistd.h>
@@ -23,7 +24,7 @@ static NSString *const kSafariDesktopUA =
 // POST /log, POST /eval, POST /navigate.
 static NSInteger const kVDLocalAPIPort = 8123;
 
-@interface BrowserViewController () <WKNavigationDelegate, WKScriptMessageHandler, NSURLSessionDownloadDelegate, WKDownloadDelegate>
+@interface BrowserViewController () <WKNavigationDelegate, WKScriptMessageHandler, NSURLSessionDownloadDelegate, WKDownloadDelegate, AVAssetDownloadDelegate>
 @property (nonatomic, strong) NSMutableArray<WKWebView *> *tabs;
 // Chrome tab id -> its browsing WKWebView. The web UI is the source of truth
 // for the tab list and pushes it via `syncTabs`; this map keeps each tab's
@@ -62,6 +63,9 @@ static NSInteger const kVDLocalAPIPort = 8123;
 @property (nonatomic, strong) NSMutableSet<NSString *> *hlsCancelled;
 @property (nonatomic, strong) NSMutableDictionary<NSString *, NSNumber *> *jobWKDownloadKey; // jobId -> download pointer key
 @property (nonatomic, strong) NSMutableDictionary<NSNumber *, NSString *> *wkDownloadJobMap; // pointerKey -> jobId
+@property (nonatomic, strong) AVAssetDownloadURLSession *avDownloadSession;
+@property (nonatomic, strong) NSMutableDictionary<NSString *, AVAssetDownloadTask *> *jobAVTaskMap;
+@property (nonatomic, strong) NSMutableDictionary<NSNumber *, NSString *> *avTaskJobMap;
 // Framed browsing pane helpers â€” implemented below, called from the tab code.
 - (void)resetPaneForWebView:(WKWebView *)web;
 - (void)applyBrowserPane:(NSDictionary *)payload;
@@ -176,6 +180,11 @@ static NSInteger const kVDLocalAPIPort = 8123;
     self.hlsCancelled = [NSMutableSet set];
     self.jobWKDownloadKey = [NSMutableDictionary dictionary];
     self.wkDownloadJobMap = [NSMutableDictionary dictionary];
+    self.jobAVTaskMap = [NSMutableDictionary dictionary];
+    self.avTaskJobMap = [NSMutableDictionary dictionary];
+    NSURLSessionConfiguration *avCfg = [NSURLSessionConfiguration backgroundSessionConfigurationWithIdentifier:@"com.maurinex.videodownloader.avbg"];
+    avCfg.allowsCellularAccess = YES;
+    self.avDownloadSession = [AVAssetDownloadURLSession sessionWithConfiguration:avCfg assetDownloadDelegate:self delegateQueue:[NSOperationQueue mainQueue]];
 
     NSDictionary *savedMeta = [[NSUserDefaults standardUserDefaults] dictionaryForKey:kJobMetaDefaultsKey];
     if (savedMeta) {
@@ -1604,6 +1613,36 @@ static NSString *const kVDPlayerUA =
 
 #pragma mark Start / pause / resume / cancel / remove
 
+- (void)startAVHLSDownloadWithID:(NSString *)jobId urlString:(NSString *)urlString title:(NSString *)title ext:(NSString *)ext {
+    [self localPushLog:[NSString stringWithFormat:@"av: start job=%@ url=%@", jobId, [urlString substringToIndex:MIN((NSUInteger)120, urlString.length)]]];
+    NSMutableDictionary *meta = [NSMutableDictionary dictionaryWithDictionary:self.jobMetaMap[jobId] ?: @{}];
+    meta[@"url"] = urlString;
+    meta[@"ext"] = @"movpkg";
+    if (title.length) meta[@"title"] = title;
+    [self setJobMeta:meta forID:jobId];
+    NSURL *url = [NSURL URLWithString:urlString];
+    if (!url) {
+        [self sendToChrome:@{@"source":@"vd-native",@"type":@"download-progress",@"payload":@{@"id":jobId,@"status":@"error",@"error":@"Bad URL"}}];
+        return;
+    }
+    AVURLAsset *asset = [AVURLAsset URLAssetWithURL:url options:nil];
+    NSString *name = title.length ? title : @"video";
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+    AVAssetDownloadTask *task = [self.avDownloadSession assetDownloadTaskWithURLAsset:asset assetTitle:name assetArtworkData:nil options:nil];
+#pragma clang diagnostic pop
+    if (!task) {
+        [self localPushLog:[NSString stringWithFormat:@"av: failed to create task job=%@", jobId]];
+        [self sendToChrome:@{@"source":@"vd-native",@"type":@"download-progress",@"payload":@{@"id":jobId,@"status":@"error",@"error":@"Could not create AV download task"}}];
+        return;
+    }
+    task.taskDescription = jobId;
+    self.avTaskJobMap[@(task.taskIdentifier)] = jobId;
+    self.jobAVTaskMap[jobId] = task;
+    [task resume];
+    [self sendToChrome:@{ @"source": @"vd-native", @"type": @"download-progress", @"payload": @{ @"id": jobId, @"status": @"downloading", @"stage": @"downloading", @"receivedBytes": @0, @"totalBytes": @0 } }];
+}
+
 - (void)startHLSDownloadWithID:(NSString *)jobId urlString:(NSString *)urlString title:(NSString *)title ext:(NSString *)ext {
     [self.hlsCancelled removeObject:jobId];
     [self localPushLog:[NSString stringWithFormat:@"hls: start job=%@ url=%@", jobId, [urlString substringToIndex:MIN((NSUInteger)120, urlString.length)]]];
@@ -1751,10 +1790,10 @@ static NSString *const kVDPlayerUA =
     NSURL *url = [NSURL URLWithString:urlString];
     if (!url || !jobId) return;
 
-    // HLS (.m3u8) can't be downloaded as a single file via NSURLSessionDownloadTask.
+    // HLS (.m3u8/manifest) - use AVAssetDownloadTask so iOS handles the stream.
     NSString *lower = urlString.lowercaseString;
-    if ([lower containsString:@".m3u8"] || [lower containsString:@"hls_playlist"] || [lower containsString:@"hls_manifest"]) {
-        [self startHLSDownloadWithID:jobId urlString:urlString title:title ext:ext];
+    if ([lower containsString:@".m3u8"] || [lower containsString:@"hls_playlist"] || [lower containsString:@"hls_manifest"] || [lower containsString:@"hls_variant"]) {
+        [self startAVHLSDownloadWithID:jobId urlString:urlString title:title ext:ext];
         return;
     }
 
@@ -2029,6 +2068,18 @@ static NSString *const kVDPlayerUA =
 }
 
 - (void)URLSession:(NSURLSession *)session task:(NSURLSessionTask *)task didCompleteWithError:(NSError *)error {
+    // AVAssetDownloadTask
+    NSString *avJobId = self.avTaskJobMap[@(task.taskIdentifier)];
+    if (avJobId) {
+        if (!error) return; // success handled by didFinishDownloadingToURL
+        [self localPushLog:[NSString stringWithFormat:@"av: error id=%@ code=%ld err=%@", avJobId, (long)error.code, error.localizedDescription ?: @"unknown"]];
+        [self.avTaskJobMap removeObjectForKey:@(task.taskIdentifier)];
+        [self.jobAVTaskMap removeObjectForKey:avJobId];
+        [self clearJobTracking:avJobId];
+        [self sendToChrome:@{ @"source": @"vd-native", @"type": @"download-progress", @"payload": @{ @"id": avJobId, @"status": @"error", @"error": error.localizedDescription ?: @"Download failed" } }];
+        return;
+    }
+
     NSString *jobId = self.taskJobMap[@(task.taskIdentifier)];
     if (!jobId || !error) return;
     // User-initiated cancel already reported its own state (or is a pause).
@@ -2066,6 +2117,54 @@ static NSString *const kVDPlayerUA =
     });
 }
 
+
+
+#pragma mark - AVAssetDownloadDelegate
+
+- (void)URLSession:(NSURLSession *)session assetDownloadTask:(AVAssetDownloadTask *)assetDownloadTask didFinishDownloadingToURL:(NSURL *)location {
+    NSString *jobId = self.avTaskJobMap[@(assetDownloadTask.taskIdentifier)] ?: assetDownloadTask.taskDescription;
+    if (!jobId) return;
+    NSString *destDir = [self privateDownloadDirectory];
+    NSString *filename = [NSString stringWithFormat:@"%@.movpkg", jobId];
+    NSString *destPath = [destDir stringByAppendingPathComponent:filename];
+    if ([NSFileManager.defaultManager fileExistsAtPath:destPath]) {
+        [NSFileManager.defaultManager removeItemAtPath:destPath error:nil];
+    }
+    NSError *moveErr = nil;
+    // movpkg is a directory package; moveItem works.
+    [NSFileManager.defaultManager moveItemAtURL:location toURL:[NSURL fileURLWithPath:destPath] error:&moveErr];
+    unsigned long long fileSize = 0;
+    if (!moveErr) {
+        // for package, rough size
+        NSDictionary *attrs = [NSFileManager.defaultManager attributesOfItemAtPath:destPath error:nil];
+        fileSize = [attrs fileSize];
+    }
+    [self localPushLog:[NSString stringWithFormat:@"av: complete id=%@ bytes=%llu err=%@", jobId, fileSize, moveErr.localizedDescription ?: @"none"]];
+    [self.avTaskJobMap removeObjectForKey:@(assetDownloadTask.taskIdentifier)];
+    [self.jobAVTaskMap removeObjectForKey:jobId];
+    [self clearJobTracking:jobId];
+    [self sendToChrome:@{ @"source": @"vd-native", @"type": @"download-progress", @"payload": @{ @"id": jobId, @"status": @"complete", @"filePath": destPath, @"receivedBytes": @(fileSize), @"totalBytes": @(fileSize) } }];
+    [self sendStorageInfo];
+}
+
+- (void)URLSession:(NSURLSession *)session assetDownloadTask:(AVAssetDownloadTask *)assetDownloadTask didLoadTimeRange:(CMTimeRange)timeRange totalTimeRangesLoaded:(NSArray<NSValue *> *)loadedTimeRanges timeRangeExpectedToLoad:(CMTimeRange)timeRangeExpectedToLoad {
+    NSString *jobId = self.avTaskJobMap[@(assetDownloadTask.taskIdentifier)] ?: assetDownloadTask.taskDescription;
+    if (!jobId) return;
+    float total = 0;
+    for (NSValue *v in loadedTimeRanges) {
+        CMTimeRange r = [v CMTimeRangeValue];
+        total += (float)CMTimeGetSeconds(r.duration);
+    }
+    float expected = (float)CMTimeGetSeconds(timeRangeExpectedToLoad.duration);
+    if (expected <= 0) return;
+    int pct = (int)MIN(100, (total / expected) * 100.0f);
+    static NSMutableDictionary<NSString*, NSNumber*> *lastPct = nil;
+    if (!lastPct) lastPct = [NSMutableDictionary dictionary];
+    int prev = [lastPct[jobId] intValue];
+    if (pct == prev && pct != 100) return;
+    lastPct[jobId] = @(pct);
+    [self sendToChrome:@{ @"source": @"vd-native", @"type": @"download-progress", @"payload": @{ @"id": jobId, @"status": @"downloading", @"receivedBytes": @(pct), @"totalBytes": @100 } }];
+}
 
 #pragma mark - WKDownloadDelegate
 
