@@ -1916,8 +1916,7 @@ static NSString *const kVDPlayerUA =
         }
         NSDictionary *resp = [self localHandleMethod:method path:path body:bodyStr];
         if (!resp) return;
-        NSArray *json = [NSJSONSerialization JSONObjectWithJSONObject:resp[@"json"] options:0 error:NULL];
-        NSData *jsonData = [NSJSONSerialization dataWithJSONObject:json options:0 error:NULL];
+        NSData *jsonData = [NSJSONSerialization dataWithJSONObject:resp[@"json"] options:0 error:NULL];
         [self localWriteResponse:clientFd status:resp[@"status"] body:jsonData];
         settled = YES;
     }
@@ -1987,7 +1986,7 @@ static NSString *const kVDPlayerUA =
             if (body.length) {
                 NSData *bd = [body dataUsingEncoding:NSUTF8StringEncoding];
                 if (bd) {
-                    id parsed = [NSJSONSerialization JSONObjectWithJSONObject:bd options:0 error:NULL];
+                    id parsed = [NSJSONSerialization JSONObjectWithData:bd options:0 error:NULL];
                     if ([parsed isKindOfClass:NSDictionary.class]) code = parsed[@"js"];
                 }
             }
@@ -1998,7 +1997,7 @@ static NSString *const kVDPlayerUA =
             if (body.length) {
                 NSData *bd = [body dataUsingEncoding:NSUTF8StringEncoding];
                 if (bd) {
-                    id parsed = [NSJSONSerialization JSONObjectWithJSONObject:bd options:0 error:NULL];
+                    id parsed = [NSJSONSerialization JSONObjectWithData:bd options:0 error:NULL];
                     if ([parsed isKindOfClass:NSDictionary.class]) {
                         NSString *url = parsed[@"url"];
                         if ([url isKindOfClass:NSString.class] && [url length]) {
