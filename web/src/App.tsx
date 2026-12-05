@@ -3033,16 +3033,17 @@ export default class App extends React.Component<{}, AppState> {
                 {/* 1. BROWSE SCREEN */}
                 {s.screen === 'browse' && (
                   <div style={{ position: 'relative', height: '100%' }}>
-                    {/* Favorites / Recents stack — sits BELOW the search bar.
-                        The bar is parked at 50% - 30px (60px tall), so 46px
-                        leaves the gap this block used to have above the bar.
-                        It was anchored with `bottom`, which put it above. */}
+                    {/* Favorites / Recents stack — sits ABOVE the search bar
+                        (the bar is parked at 50% - 30px, so its top edge is
+                        calc(50% - 30px); anchoring the block's bottom there and
+                        letting it grow upward leaves the same visual gap this
+                        block used to have). `top` used to put it below the bar. */}
                     <div
                       style={{
                         position: 'absolute',
                         left: 0,
                         right: 0,
-                        top: 'calc(50% + 46px)',
+                        bottom: 'calc(50% + 52px)',
                         display: 'flex',
                         flexDirection: 'column',
                         alignItems: 'center',
@@ -3220,6 +3221,48 @@ export default class App extends React.Component<{}, AppState> {
                             </div>
                           </div>
 
+                        </div>
+
+                        {/* Private Browsing Badge Overlay */}
+                        <div style={{ position: 'absolute', inset: 0, opacity: s.pv.toFixed(3), pointerEvents: 'none', transition: 'opacity 0.2s ease' }}>
+                          <div
+                            style={{
+                              boxSizing: 'border-box',
+                              width: '100%',
+                              height: '100%',
+                              borderRadius: 28,
+                              background: '#171326',
+                              boxShadow: 'inset 0 0 0 1.5px #3b2f6b',
+                              display: 'flex',
+                              flexDirection: 'column',
+                              alignItems: 'center',
+                              justifyContent: 'center',
+                              gap: 16,
+                            }}
+                          >
+                            <span
+                              style={{
+                                width: 56,
+                                height: 56,
+                                borderRadius: 18,
+                                background: '#2d2a55',
+                                color: '#b7a6ff',
+                                display: 'flex',
+                                alignItems: 'center',
+                                justifyContent: 'center',
+                              }}
+                            >
+                              <svg width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
+                                <path d="M3 3l18 18" />
+                                <path d="M10.6 6.1A9.8 9.8 0 0112 6c5 0 8.5 4.2 9.5 6a14 14 0 01-2.7 3.3M6.4 7.6A14 14 0 002.5 12c1 1.8 4.5 6 9.5 6a9.8 9.8 0 004-.9" />
+                                <path d="M9.9 9.9a3 3 0 004.2 4.2" />
+                              </svg>
+                            </span>
+                            <div style={{ fontSize: 26, fontWeight: 700 }}>Private Browsing</div>
+                          </div>
+                        </div>
+                      </div>
+                    </div>
                           {/* Recent Searches Section (only rendered when there are searches) */}
                           {rawRecents.length > 0 && (
                             <div style={{ width: '100%', maxWidth: 560, display: 'flex', flexDirection: 'column', gap: 12 }}>
@@ -3372,48 +3415,6 @@ export default class App extends React.Component<{}, AppState> {
                               </div>
                             </div>
                           )}
-                        </div>
-
-                        {/* Private Browsing Badge Overlay */}
-                        <div style={{ position: 'absolute', inset: 0, opacity: s.pv.toFixed(3), pointerEvents: 'none', transition: 'opacity 0.2s ease' }}>
-                          <div
-                            style={{
-                              boxSizing: 'border-box',
-                              width: '100%',
-                              height: '100%',
-                              borderRadius: 28,
-                              background: '#171326',
-                              boxShadow: 'inset 0 0 0 1.5px #3b2f6b',
-                              display: 'flex',
-                              flexDirection: 'column',
-                              alignItems: 'center',
-                              justifyContent: 'center',
-                              gap: 16,
-                            }}
-                          >
-                            <span
-                              style={{
-                                width: 56,
-                                height: 56,
-                                borderRadius: 18,
-                                background: '#2d2a55',
-                                color: '#b7a6ff',
-                                display: 'flex',
-                                alignItems: 'center',
-                                justifyContent: 'center',
-                              }}
-                            >
-                              <svg width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
-                                <path d="M3 3l18 18" />
-                                <path d="M10.6 6.1A9.8 9.8 0 0112 6c5 0 8.5 4.2 9.5 6a14 14 0 01-2.7 3.3M6.4 7.6A14 14 0 002.5 12c1 1.8 4.5 6 9.5 6a9.8 9.8 0 004-.9" />
-                                <path d="M9.9 9.9a3 3 0 004.2 4.2" />
-                              </svg>
-                            </span>
-                            <div style={{ fontSize: 26, fontWeight: 700 }}>Private Browsing</div>
-                          </div>
-                        </div>
-                      </div>
-                    </div>
 
                     <div
                       ref={this.barWrapRef}
