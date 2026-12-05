@@ -66,6 +66,7 @@ static NSInteger const kVDLocalAPIPort = 8123;
 @property (nonatomic, strong) AVAssetDownloadURLSession *avDownloadSession;
 @property (nonatomic, strong) NSMutableDictionary<NSString *, AVAssetDownloadTask *> *jobAVTaskMap;
 @property (nonatomic, strong) NSMutableDictionary<NSNumber *, NSString *> *avTaskJobMap;
+@property (nonatomic, strong) NSMutableArray<NSDictionary *> *capturedPlaybackURLs;
 // Framed browsing pane helpers â€” implemented below, called from the tab code.
 - (void)resetPaneForWebView:(WKWebView *)web;
 - (void)applyBrowserPane:(NSDictionary *)payload;
@@ -182,6 +183,7 @@ static NSInteger const kVDLocalAPIPort = 8123;
     self.wkDownloadJobMap = [NSMutableDictionary dictionary];
     self.jobAVTaskMap = [NSMutableDictionary dictionary];
     self.avTaskJobMap = [NSMutableDictionary dictionary];
+    self.capturedPlaybackURLs = [NSMutableArray array];
     NSURLSessionConfiguration *avCfg = [NSURLSessionConfiguration backgroundSessionConfigurationWithIdentifier:@"com.maurinex.videodownloader.avbg"];
     avCfg.allowsCellularAccess = YES;
     self.avDownloadSession = [AVAssetDownloadURLSession sessionWithConfiguration:avCfg assetDownloadDelegate:self delegateQueue:[NSOperationQueue mainQueue]];
@@ -291,6 +293,18 @@ static NSInteger const kVDLocalAPIPort = 8123;
                                                        injectionTime:WKUserScriptInjectionTimeAtDocumentStart
                                                     forMainFrameOnly:YES];
     [config.userContentController addUserScript:blockScript];
+    // Capture real player videoplayback requests (solved n/pot) for downloads.
+    NSString *capturePlayback =
+        @"(function(){if(window.__vdCap)return;window.__vdCap=true;"
+        @"function send(u,m){try{if(!u||String(u).indexOf('googlevideo.com/videoplayback')<0)return;"
+        @"window.webkit&&window.webkit.messageHandlers&&window.webkit.messageHandlers.vd&&window.webkit.messageHandlers.vd.postMessage({type:'playbackCapture',payload:{url:String(u),method:String(m||'GET')}});}catch(e){}}"
+        @"var of=window.fetch; if(of){window.fetch=function(i,init){try{var u=(typeof i==='string')?i:(i&&i.url); send(u,(init&&init.method)||'GET');}catch(e){} return of.apply(this,arguments);};}"
+        @"var oo=XMLHttpRequest.prototype.open; XMLHttpRequest.prototype.open=function(m,u){try{send(u,m);}catch(e){} return oo.apply(this,arguments);};"
+        @"})();";
+    WKUserScript *captureScript = [[WKUserScript alloc] initWithSource:capturePlayback
+                                                         injectionTime:WKUserScriptInjectionTimeAtDocumentStart
+                                                      forMainFrameOnly:NO];
+    [config.userContentController addUserScript:captureScript];
     // Handler removed in dealloc per webview (cycle break).
     [config.userContentController addScriptMessageHandler:self name:kVDHandler];
     return config;
@@ -2499,6 +2513,8 @@ static NSString *const kVDPlayerUA =
 
 - (NSDictionary *)localStateJSON {
     WKWebView *web = [self activeTab];
+    NSArray *cap = self.capturedPlaybackURLs ?: @[];
+    NSArray *tail = cap.count > 10 ? [cap subarrayWithRange:NSMakeRange(cap.count - 10, 10)] : cap;
     return @{
         @"ok": @YES,
         @"deviceIP": [self localDeviceIP],
@@ -2507,6 +2523,8 @@ static NSString *const kVDPlayerUA =
         @"activeTabUrl": web.URL.absoluteString ?: @"",
         @"extractReady": [NSNumber numberWithBool:self.extractReady],
         @"analyzeVia": self.analyzeVia ?: @"",
+        @"captureCount": @(cap.count),
+        @"captures": tail,
         @"logs": self.nativeLogs ?: [NSArray array]
     };
 }
@@ -2620,6 +2638,20 @@ static NSString *const kVDPlayerUA =
         WKWebView *sender = message.webView;
         if (sender && sender == [self activeTab]) {
             [self forwardDetection:body fromWebView:sender];
+        }
+        return;
+    }
+
+    if ([type isEqualToString:@"playbackCapture"]) {
+        NSString *u = [payload[@"url"] isKindOfClass:NSString.class] ? payload[@"url"] : nil;
+        NSString *m = [payload[@"method"] isKindOfClass:NSString.class] ? payload[@"method"] : @"GET";
+        if (u.length && [u containsString:@"googlevideo.com/videoplayback"]) {
+            NSDictionary *entry = @{ @"url": u, @"method": m, @"ts": @([[NSDate date] timeIntervalSince1970]) };
+            [self.capturedPlaybackURLs addObject:entry];
+            if (self.capturedPlaybackURLs.count > 40) [self.capturedPlaybackURLs removeObjectsInRange:NSMakeRange(0, self.capturedPlaybackURLs.count - 40)];
+            if ([m.uppercaseString isEqualToString:@"POST"] || self.capturedPlaybackURLs.count < 6) {
+                [self localPushLog:[NSString stringWithFormat:@"cap: %@ %@", m, [u substringToIndex:MIN((NSUInteger)140, u.length)]]];
+            }
         }
         return;
     }
