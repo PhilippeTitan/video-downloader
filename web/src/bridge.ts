@@ -254,6 +254,8 @@ export interface PlayerAnalysis {
   via?: string
   videoDetails?: Record<string, any>
   streamingData?: Record<string, any>
+  /** HLS master manifest fetched natively (avoids CORS in file:// webview). */
+  hlsManifest?: string
 }
 
 let analysisSeq = 0

@@ -3,7 +3,7 @@ import { hasNativeShell, requestGoBack, requestGoForward, requestBrowserPane, re
 import type { BrowserPaneRect } from './bridge'
 import { LocalEngine } from './api'
 import type { ApiClient } from './api'
-import { extractFormats, formatMeta, summarizePlayer } from './extract'
+import { extractFormats, formatMeta, summarizePlayer, hlsFormatsFromMaster } from './extract'
 
 interface FavItem {
   label: string
@@ -1153,12 +1153,38 @@ export default class App extends React.Component<{}, AppState> {
       const player = await requestAnalysis(url)
       if (player?.ok && player.streamingData) {
         const extracted = extractFormats(player.streamingData)
-        if (extracted.length) {
+        let merged = [...extracted]
+        // Higher qualities: YouTube's adaptive formats no longer carry direct
+        // URLs (SABR). When an HLS manifest exists, parse it to expose
+        // 1080p/720p/480p... options (one per resolution, original audio).
+        const hlsManifest = (player as any).hlsManifest
+        const hlsUrl = (player.streamingData as any).hlsManifestUrl
+        let master: string | null = typeof hlsManifest === 'string' && hlsManifest.length ? hlsManifest : null
+        if (!master && typeof hlsUrl === 'string' && hlsUrl.length > 0) {
+          try {
+            const r = await fetch(hlsUrl)
+            if (r.ok) master = await r.text()
+          } catch {}
+        }
+        if (master) {
+          try {
+            const hls = hlsFormatsFromMaster(master)
+            for (const hf of hls) {
+              if (merged.some((m) => m.kind === 'video' && m.height === hf.height)) continue
+              merged.push(hf)
+            }
+            merged.sort((a, b) => {
+              if (a.kind !== b.kind) return a.kind === 'video' ? -1 : 1
+              return (b.height || 0) - (a.height || 0)
+            })
+          } catch {}
+        }
+        if (merged.length) {
           const summary = summarizePlayer(player.videoDetails)
-          const formats: FormatOption[] = extracted.map((f) => ({
+          const formats: FormatOption[] = merged.map((f) => ({
             id: f.id,
             label: f.label,
-            meta: formatMeta(f),
+            meta: formatMeta(f) + ((f.id.startsWith('hls-')) ? ' · HLS' : ''),
             url: f.url,
             ext: f.ext,
             kind: f.kind,
@@ -1172,9 +1198,6 @@ export default class App extends React.Component<{}, AppState> {
               durationSec: summary.durationSec,
               formats,
             },
-            // Default to a file that actually plays end-to-end: adaptive
-            // video-only streams are silent, so prefer a muxed row when one is
-            // available (YouTube muxes audio+video only up to ~360p).
             fmt:
               formats.find((f) => f.kind === 'video' && f.hasAudio && f.url)?.id ||
               formats.find((f) => f.kind === 'video' && f.url)?.id ||

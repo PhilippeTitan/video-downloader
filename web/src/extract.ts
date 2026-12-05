@@ -1,4 +1,4 @@
-/**
+﻿/**
  * Shared YouTube/media format extraction.
  *
  * Lives in src/ (not server/) because it must run in BOTH places:
@@ -161,4 +161,82 @@ export function summarizePlayer(videoDetails: any): PlayerSummary {
       ? parseInt(videoDetails.lengthSeconds) || 0
       : undefined,
   }
+}
+
+export interface HlsVariant {
+  url: string
+  height: number
+  bandwidth: number
+  codecs?: string
+  audioGroup?: string
+}
+
+/**
+ * Parse a YouTube HLS master manifest into one variant per resolution.
+ * Prefers the original / en-US audio track when multiple dubs exist.
+ */
+export function parseHlsMaster(master: string): HlsVariant[] {
+  const lines = master.split(/\r?\n/)
+  const variants: HlsVariant[] = []
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i]
+    if (!line.startsWith('#EXT-X-STREAM-INF:')) continue
+    const next = (lines[i + 1] || '').trim()
+    if (!next || next.startsWith('#')) continue
+    const attrs = line.slice('#EXT-X-STREAM-INF:'.length)
+    const res = attrs.match(/RESOLUTION=(\d+)x(\d+)/)
+    const bw = attrs.match(/BANDWIDTH=(\d+)/)
+    const codecs = attrs.match(/CODECS="([^"]+)"/)
+    const audio = attrs.match(/YT-EXT-AUDIO-CONTENT-ID="([^"]+)"/) || attrs.match(/AUDIO="([^"]+)"/)
+    if (!res) continue
+    const height = parseInt(res[2], 10) || 0
+    variants.push({
+      url: next,
+      height,
+      bandwidth: bw ? parseInt(bw[1], 10) || 0 : 0,
+      codecs: codecs ? codecs[1] : undefined,
+      audioGroup: audio ? audio[1] : undefined,
+    })
+  }
+
+  // Group by height, prefer original/en-US audio, then highest bandwidth.
+  const byHeight = new Map<number, HlsVariant[]>()
+  for (const v of variants) {
+    const list = byHeight.get(v.height) || []
+    list.push(v)
+    byHeight.set(v.height, list)
+  }
+  const picked: HlsVariant[] = []
+  for (const [height, list] of byHeight.entries()) {
+    list.sort((a, b) => {
+      const score = (v: HlsVariant) => {
+        const g = (v.audioGroup || '').toLowerCase()
+        if (g.includes('original') || g === 'en-us.4' || g === 'en-us') return 3
+        if (g.startsWith('en')) return 2
+        return 1
+      }
+      const sa = score(a)
+      const sb = score(b)
+      if (sa !== sb) return sb - sa
+      return b.bandwidth - a.bandwidth
+    })
+    picked.push({ ...list[0], height })
+  }
+  picked.sort((a, b) => b.height - a.height)
+  return picked
+}
+
+/** Build downloadable HLS format options from a master manifest. */
+export function hlsFormatsFromMaster(master: string): ExtractedFormat[] {
+  return parseHlsMaster(master).map((v) => ({
+    id: `hls-${v.height}`,
+    label: `${v.height}p`,
+    ext: 'ts',
+    kind: 'video',
+    height: v.height,
+    bitrateKbps: v.bandwidth ? Math.round(v.bandwidth / 1000) : undefined,
+    url: v.url,
+    hasAudio: true,
+    vcodec: v.codecs,
+  }))
 }

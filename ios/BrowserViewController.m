@@ -59,6 +59,7 @@ static NSInteger const kVDLocalAPIPort = 8123;
 @property (nonatomic, strong) NSMutableDictionary<NSString *, NSNumber *> *lastTickAt;
 @property (nonatomic, strong) NSMutableDictionary<NSString *, NSNumber *> *lastTickBytes;
 @property (nonatomic, strong) NSMutableDictionary<NSString *, NSNumber *> *lastSpeed;
+@property (nonatomic, strong) NSMutableSet<NSString *> *hlsCancelled;
 // Framed browsing pane helpers — implemented below, called from the tab code.
 - (void)resetPaneForWebView:(WKWebView *)web;
 - (void)applyBrowserPane:(NSDictionary *)payload;
@@ -170,6 +171,7 @@ static NSInteger const kVDLocalAPIPort = 8123;
     self.lastTickAt = [NSMutableDictionary dictionary];
     self.lastTickBytes = [NSMutableDictionary dictionary];
     self.lastSpeed = [NSMutableDictionary dictionary];
+    self.hlsCancelled = [NSMutableSet set];
 
     NSDictionary *savedMeta = [[NSUserDefaults standardUserDefaults] dictionaryForKey:kJobMetaDefaultsKey];
     if (savedMeta) {
@@ -1210,6 +1212,24 @@ static NSString *const kVDPlayerUA =
     [self localPushLog:[NSString stringWithFormat:@"analyze: result req=%@ ok=%@ status=%@ via=%@", requestId, ok ? @"YES" : @"NO", status ?: @"(nil)", via ?: @"(nil)"]];
     if (details) payload[@"videoDetails"] = details;
     if (streaming) payload[@"streamingData"] = streaming;
+
+    NSString *hls = [streaming[@"hlsManifestUrl"] isKindOfClass:NSString.class] ? streaming[@"hlsManifestUrl"] : nil;
+    if (ok && hls.length) {
+        __weak typeof(self) weakSelf = self;
+        dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
+            __strong typeof(self) self2 = weakSelf;
+            if (!self2) return;
+            NSString *manifest = [NSString stringWithContentsOfURL:[NSURL URLWithString:hls] encoding:NSUTF8StringEncoding error:nil];
+            if (!manifest.length) {
+                NSData *d = [NSData dataWithContentsOfURL:[NSURL URLWithString:hls]];
+                if (d) manifest = [[NSString alloc] initWithData:d encoding:NSUTF8StringEncoding];
+            }
+            if (manifest.length) payload[@"hlsManifest"] = manifest;
+            dispatch_async(dispatch_get_main_queue(), ^{ [self2 sendToChrome:@{ @"source": @"vd-native", @"type": @"analyze-result", @"payload": payload }]; });
+        });
+        return;
+    }
+
     [self sendToChrome:@{
         @"source": @"vd-native",
         @"type": @"analyze-result",
@@ -1577,9 +1597,144 @@ static NSString *const kVDPlayerUA =
 
 #pragma mark Start / pause / resume / cancel / remove
 
+- (void)startHLSDownloadWithID:(NSString *)jobId urlString:(NSString *)urlString title:(NSString *)title ext:(NSString *)ext {
+    [self.hlsCancelled removeObject:jobId];
+    NSMutableDictionary *meta = [NSMutableDictionary dictionaryWithDictionary:self.jobMetaMap[jobId] ?: @{}];
+    meta[@"url"] = urlString;
+    meta[@"ext"] = ext.length ? ext : @"ts";
+    if (title.length) meta[@"title"] = title;
+    [self setJobMeta:meta forID:jobId];
+    [self sendToChrome:@{ @"source": @"vd-native", @"type": @"download-progress",
+        @"payload": @{ @"id": jobId, @"status": @"downloading", @"stage": @"downloading", @"receivedBytes": @0, @"totalBytes": @0 } }];
+
+    __weak typeof(self) weakSelf = self;
+    dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
+        __strong typeof(self) self2 = weakSelf;
+        if (!self2) return;
+        NSError *err = nil;
+        NSString *playlist = [NSString stringWithContentsOfURL:[NSURL URLWithString:urlString] encoding:NSUTF8StringEncoding error:&err];
+        if (!playlist.length) {
+            NSData *d = [NSData dataWithContentsOfURL:[NSURL URLWithString:urlString] options:0 error:&err];
+            if (d) playlist = [[NSString alloc] initWithData:d encoding:NSUTF8StringEncoding];
+        }
+        if (!playlist.length) {
+            dispatch_async(dispatch_get_main_queue(), ^{ [self2 sendToChrome:@{ @"source": @"vd-native", @"type": @"download-progress", @"payload": @{ @"id": jobId, @"status": @"error", @"error": err.localizedDescription ?: @"Failed to fetch HLS playlist" } }]; });
+            return;
+        }
+
+        NSURL *baseURL = [NSURL URLWithString:urlString];
+        NSArray<NSString *> *lines = [playlist componentsSeparatedByCharactersInSet:[NSCharacterSet newlineCharacterSet]];
+        // If this is a master playlist, pick best RESOLUTION variant.
+        BOOL isMaster = [playlist containsString:@"#EXT-X-STREAM-INF"];
+        NSString *mediaURLString = urlString;
+        if (isMaster) {
+            int bestH = -1; int bestBW = -1; NSString *best = nil;
+            for (NSUInteger i = 0; i < lines.count; i++) {
+                NSString *l = [lines[i] stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceCharacterSet]];
+                if (![l hasPrefix:@"#EXT-X-STREAM-INF"]) continue;
+                NSString *next = (i + 1 < lines.count) ? [lines[i+1] stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]] : @"";
+                if (next.length == 0 || [next hasPrefix:@"#"]) continue;
+                NSRegularExpression *reH = [NSRegularExpression regularExpressionWithPattern:@"RESOLUTION=\\d+x(\\d+)" options:0 error:nil];
+                NSTextCheckingResult *mH = [reH firstMatchInString:l options:0 range:NSMakeRange(0, l.length)];
+                int h = mH ? [[l substringWithRange:[mH rangeAtIndex:1]] intValue] : 0;
+                NSRegularExpression *reB = [NSRegularExpression regularExpressionWithPattern:@"BANDWIDTH=(\\d+)" options:0 error:nil];
+                NSTextCheckingResult *mB = [reB firstMatchInString:l options:0 range:NSMakeRange(0, l.length)];
+                int bw = mB ? [[l substringWithRange:[mB rangeAtIndex:1]] intValue] : 0;
+                if (h > bestH || (h == bestH && bw > bestBW)) { bestH = h; bestBW = bw; best = next; }
+            }
+            if (best.length) {
+                NSURL *u = [NSURL URLWithString:best relativeToURL:baseURL];
+                mediaURLString = u.absoluteString ?: best;
+            }
+            err = nil;
+            NSString *media = [NSString stringWithContentsOfURL:[NSURL URLWithString:mediaURLString] encoding:NSUTF8StringEncoding error:&err];
+            if (!media.length) { NSData *d=[NSData dataWithContentsOfURL:[NSURL URLWithString:mediaURLString] options:0 error:&err]; if(d) media=[[NSString alloc] initWithData:d encoding:NSUTF8StringEncoding]; }
+            if (!media.length) { dispatch_async(dispatch_get_main_queue(), ^{ [self2 sendToChrome:@{ @"source": @"vd-native", @"type": @"download-progress", @"payload": @{ @"id": jobId, @"status": @"error", @"error": @"Failed to fetch HLS media playlist" } }]; }); return; }
+            playlist = media;
+            baseURL = [NSURL URLWithString:mediaURLString];
+            lines = [playlist componentsSeparatedByCharactersInSet:[NSCharacterSet newlineCharacterSet]];
+        }
+
+        NSMutableArray<NSURL *> *segments = [NSMutableArray array];
+        for (NSString *raw in lines) {
+            NSString *l = [raw stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+            if (l.length == 0 || [l hasPrefix:@"#"]) continue;
+            NSURL *u = [NSURL URLWithString:l relativeToURL:baseURL];
+            if (u) [segments addObject:u];
+        }
+        if (segments.count == 0) {
+            dispatch_async(dispatch_get_main_queue(), ^{ [self2 sendToChrome:@{ @"source": @"vd-native", @"type": @"download-progress", @"payload": @{ @"id": jobId, @"status": @"error", @"error": @"No HLS segments found" } }]; });
+            return;
+        }
+
+        NSString *destDir = [self2 privateDownloadDirectory];
+        NSString *useExt = ext.length ? ext : @"ts";
+        NSString *destPath = [destDir stringByAppendingPathComponent:[NSString stringWithFormat:@"%@.%@", jobId, useExt]];
+        NSString *tmpPath = [destDir stringByAppendingPathComponent:[NSString stringWithFormat:@"%@.part", jobId]];
+        [[NSFileManager defaultManager] removeItemAtPath:tmpPath error:nil];
+        [[NSFileManager defaultManager] createFileAtPath:tmpPath contents:nil attributes:nil];
+        NSFileHandle *fh = [NSFileHandle fileHandleForWritingAtPath:tmpPath];
+        if (!fh) {
+            dispatch_async(dispatch_get_main_queue(), ^{ [self2 sendToChrome:@{ @"source": @"vd-native", @"type": @"download-progress", @"payload": @{ @"id": jobId, @"status": @"error", @"error": @"Could not create output file" } }]; });
+            return;
+        }
+
+        long long received = 0;
+        NSUInteger total = segments.count;
+        BOOL failed = NO;
+        for (NSUInteger i = 0; i < total; i++) {
+            if ([self2.hlsCancelled containsObject:jobId]) { failed = YES; break; }
+            @autoreleasepool {
+                NSError *segErr = nil;
+                NSMutableURLRequest *req = [NSMutableURLRequest requestWithURL:segments[i]];
+                [req setValue:@"Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.7 Safari/605.1.15" forHTTPHeaderField:@"User-Agent"];
+                if ([self2 activeTab].URL.absoluteString) { [req setValue:[self2 activeTab].URL.absoluteString forHTTPHeaderField:@"Referer"]; }
+                __block NSData *data = nil; __block NSError *segErr = nil;
+                dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+                [[[NSURLSession sharedSession] dataTaskWithRequest:req completionHandler:^(NSData *d, NSURLResponse *resp, NSError *e){ data=d; segErr=e; dispatch_semaphore_signal(sem);} ] resume];
+                dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(60*NSEC_PER_SEC)));
+                if (!data.length) {
+                    dispatch_async(dispatch_get_main_queue(), ^{ [self2 sendToChrome:@{ @"source": @"vd-native", @"type": @"download-progress", @"payload": @{ @"id": jobId, @"status": @"error", @"error": segErr.localizedDescription ?: @"Failed to download HLS segment" } }]; });
+                    failed = YES;
+                } else {
+                    [fh writeData:data];
+                    received += (long long)data.length;
+                    if (i % 3 == 0 || i == total - 1) {
+                        long long totalBytes = (long long)((double)received / (double)(i + 1) * (double)total);
+                        dispatch_async(dispatch_get_main_queue(), ^{ [self2 sendToChrome:@{ @"source": @"vd-native", @"type": @"download-progress", @"payload": @{ @"id": jobId, @"status": @"downloading", @"stage": @"downloading", @"receivedBytes": @(received), @"totalBytes": @(totalBytes) } }]; });
+                    }
+                }
+            }
+            if (failed) break;
+        }
+        [fh closeFile];
+        if (failed) {
+            if ([self2.hlsCancelled containsObject:jobId]) {
+                [[NSFileManager defaultManager] removeItemAtPath:tmpPath error:nil];
+                [self2.hlsCancelled removeObject:jobId];
+            }
+            return;
+        }
+        if ([[NSFileManager defaultManager] fileExistsAtPath:destPath]) { [[NSFileManager defaultManager] removeItemAtPath:destPath error:nil]; }
+        [[NSFileManager defaultManager] moveItemAtPath:tmpPath toPath:destPath error:nil];
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [self2 clearJobTracking:jobId];
+            [self2 sendToChrome:@{ @"source": @"vd-native", @"type": @"download-progress", @"payload": @{ @"id": jobId, @"status": @"complete", @"filePath": destPath, @"receivedBytes": @(received), @"totalBytes": @(received) } }];
+            [self2 sendStorageInfo];
+        });
+    });
+}
+
 - (void)startNativeDownloadWithID:(NSString *)jobId urlString:(NSString *)urlString title:(NSString *)title ext:(NSString *)ext {
     NSURL *url = [NSURL URLWithString:urlString];
     if (!url || !jobId) return;
+
+    // HLS (.m3u8) can't be downloaded as a single file via NSURLSessionDownloadTask.
+    NSString *lower = urlString.lowercaseString;
+    if ([lower containsString:@".m3u8"] || [lower containsString:@"hls_playlist"] || [lower containsString:@"hls_manifest"]) {
+        [self startHLSDownloadWithID:jobId urlString:urlString title:title ext:ext];
+        return;
+    }
 
     NSString *useExt = ext.length ? ext : @"mp4";
 
@@ -1656,6 +1811,7 @@ static NSString *const kVDPlayerUA =
 }
 
 - (void)cancelNativeDownloadWithID:(NSString *)jobId {
+    [self.hlsCancelled addObject:jobId];
     NSURLSessionDownloadTask *task = self.jobTaskMap[jobId];
     if (task) {
         // Drop the mapping first so didCompleteWithError ignores the cancel.
