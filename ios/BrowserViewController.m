@@ -116,7 +116,6 @@ static NSInteger const kVDLocalAPIPort = 8123;
 @property (nonatomic, assign) BOOL fabMoved;
 // In-app loopback debug API (tiny socket server so a PC-side client can read
 // state / push logs / eval JS in the packaged app over the LAN).
-@property (nonatomic, strong) NSThread *localServerThread;
 @property (nonatomic, assign) int localServerFd;
 @property (nonatomic, assign) BOOL localServerStopped;
 @property (nonatomic, strong) NSMutableArray<NSString *> *nativeLogs;
@@ -131,7 +130,6 @@ static NSInteger const kVDLocalAPIPort = 8123;
 - (void)refreshRailChrome;
 - (void)startLocalAPI;
 - (void)stopLocalAPI;
-- (void)localServerLoop:(NSThread *)thread;
 - (void)localServeClientFd:(int)clientFd;
 - (void)localWriteResponse:(int)fd status:(NSString *)status body:(NSData *)body;
 - (void)localHandleMethod:(NSString *)method path:(NSString *)path body:(NSString *)body;
@@ -1840,7 +1838,7 @@ static NSString *const kVDPlayerUA =
 #pragma mark - In-app local debug API (loopback server for the PC-side client)
 
 - (void)startLocalAPI {
-    if (self.localServerThread) return;
+    if (self.localServerFd >= 0) return;
     int fd = socket(AF_INET, SOCK_STREAM, 0);
     if (fd < 0) { NSLog(@"[vd] local api: socket() failed"); return; }
     int one = 1;
@@ -1859,24 +1857,7 @@ static NSString *const kVDPlayerUA =
     self.localServerFd = fd;
     self.localServerStopped = NO;
     self.nativeLogs = [NSMutableArray array];
-    NSThread *t = [[NSThread alloc] initWithTarget:self
-                                          selector:@selector(localServerLoop:)
-                                          argument:(id)fd
-                                     retainPlaceholders:NO];
-    [t start];
-    self.localServerThread = t;
-}
-
-- (void)stopLocalAPI {
-    self.localServerStopped = YES;
-    int fd = self.localServerFd;
-    self.localServerFd = -1;
-    if (fd >= 0) close(fd);
-}
-
-- (void)localServerLoop:(NSThread *)thread {
-    (void)thread;
-    @autoreleasepool {
+    dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
         while (YES) {
             int client = accept(self.localServerFd, NULL, NULL);
             if (client < 0) {
@@ -1886,7 +1867,14 @@ static NSString *const kVDPlayerUA =
             [self localServeClientFd:client];
             close(client);
         }
-    }
+    });
+}
+
+- (void)stopLocalAPI {
+    self.localServerStopped = YES;
+    int fd = self.localServerFd;
+    self.localServerFd = -1;
+    if (fd >= 0) close(fd);
 }
 
 - (void)localServeClientFd:(int)clientFd {
@@ -1946,7 +1934,10 @@ static NSString *const kVDPlayerUA =
     [r appendString:@"Connection: close"];
     [r appendString:crlf];
     [r appendString:crlf];
-    if (body.length > 0) [r appendData:body];
+    if (body.length > 0) {
+        NSString *bodyStr = [[NSString alloc] initWithData:body encoding:NSUTF8StringEncoding];
+        if (bodyStr.length > 0) [r appendString:bodyStr];
+    }
     NSData *d = [r dataUsingEncoding:NSUTF8StringEncoding];
     if (d.length > 0) write(fd, d.bytes, (size_t)d.length);
 }
