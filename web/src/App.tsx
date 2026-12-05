@@ -1149,6 +1149,16 @@ export default class App extends React.Component<{}, AppState> {
     // streamingData, which the shared extractor turns into formats here.
     this.setState({ detectError: null })
 
+    const sameWatch = (a?: string | null, b?: string | null) => {
+      try {
+        const ua = new URL(String(a || '')); const ub = new URL(String(b || ''));
+        const ida = ua.searchParams.get('v') || (ua.hostname.includes('youtu.be') ? ua.pathname.slice(1) : '');
+        const idb = ub.searchParams.get('v') || (ub.hostname.includes('youtu.be') ? ub.pathname.slice(1) : '');
+        return !!ida && ida === idb;
+      } catch { return a === b; }
+    };
+    const isWatch = (u?: string | null) => { try { const x = new URL(String(u || '')); return (x.hostname.includes('youtube.com') && x.pathname === '/watch' && !!x.searchParams.get('v')) || (x.hostname.includes('youtu.be') && x.pathname.length > 1); } catch { return false; } };
+
     if (hasNativeShell()) {
       const player = await requestAnalysis(url)
       if (player?.ok && player.streamingData) {
@@ -1207,31 +1217,36 @@ export default class App extends React.Component<{}, AppState> {
           return
         }
         // Shell answered OK but yielded no downloadable formats — surface why
-        // instead of falling through to a placeholder (which produced a bogus
-        // "Failed - 720p HD MP4" job with no real stream behind it).
-        this.setState({
-          detectedVideo: null,
-          fmt: '',
-          detectError: `YouTube answered but returned no downloadable formats (${player.status || 'unknown status'}). The video may be unavailable, age-restricted, region-blocked, or YouTube changed its response shape.`,
-        })
+        // instead of falling through to a placeholder.
+        if (isWatch(url) || !this.state.detectedVideo || sameWatch(this.state.detectedVideo.url, url)) {
+          this.setState({
+            detectedVideo: null,
+            fmt: '',
+            detectError: `YouTube answered but returned no downloadable formats (${player.status || 'unknown status'}). The video may be unavailable, age-restricted, region-blocked, or YouTube changed its response shape.`,
+          })
+        }
         return
       }
       if (player) {
         // Shell replied with an error status (e.g. YouTube playability failure).
         const path = player.via ? ` [${player.via}]` : ''
-        this.setState({
-          detectedVideo: null,
-          fmt: '',
-          detectError: `YouTube analysis failed${player.status ? `: ${player.status}` : ''}${path}.`,
-        })
+        if (isWatch(url) || !this.state.detectedVideo || sameWatch(this.state.detectedVideo.url, url)) {
+          this.setState({
+            detectedVideo: null,
+            fmt: '',
+            detectError: `YouTube analysis failed${player.status ? `: ${player.status}` : ''}${path}.`,
+          })
+        }
         return
       }
       // No shell reply within the timeout — the page could not be analyzed.
-      this.setState({
-        detectedVideo: null,
-        fmt: '',
-        detectError: 'The in-app browser could not reach YouTube to analyze this video (timed out or failed).',
-      })
+      if (isWatch(url) || !this.state.detectedVideo || sameWatch(this.state.detectedVideo.url, url)) {
+        this.setState({
+          detectedVideo: null,
+          fmt: '',
+          detectError: 'The in-app browser could not reach YouTube to analyze this video (timed out or failed).',
+        })
+      }
       return
     } else {
       // Plain browser (Vite dev server) — the middleware route still exists.
