@@ -23,7 +23,7 @@ static NSString *const kSafariDesktopUA =
 // POST /log, POST /eval, POST /navigate.
 static NSInteger const kVDLocalAPIPort = 8123;
 
-@interface BrowserViewController () <WKNavigationDelegate, WKScriptMessageHandler, NSURLSessionDownloadDelegate>
+@interface BrowserViewController () <WKNavigationDelegate, WKScriptMessageHandler, NSURLSessionDownloadDelegate, WKDownloadDelegate>
 @property (nonatomic, strong) NSMutableArray<WKWebView *> *tabs;
 // Chrome tab id -> its browsing WKWebView. The web UI is the source of truth
 // for the tab list and pushes it via `syncTabs`; this map keeps each tab's
@@ -60,6 +60,8 @@ static NSInteger const kVDLocalAPIPort = 8123;
 @property (nonatomic, strong) NSMutableDictionary<NSString *, NSNumber *> *lastTickBytes;
 @property (nonatomic, strong) NSMutableDictionary<NSString *, NSNumber *> *lastSpeed;
 @property (nonatomic, strong) NSMutableSet<NSString *> *hlsCancelled;
+@property (nonatomic, strong) NSMutableDictionary<NSString *, NSNumber *> *jobWKDownloadKey; // jobId -> download pointer key
+@property (nonatomic, strong) NSMutableDictionary<NSNumber *, NSString *> *wkDownloadJobMap; // pointerKey -> jobId
 // Framed browsing pane helpers â€” implemented below, called from the tab code.
 - (void)resetPaneForWebView:(WKWebView *)web;
 - (void)applyBrowserPane:(NSDictionary *)payload;
@@ -172,6 +174,8 @@ static NSInteger const kVDLocalAPIPort = 8123;
     self.lastTickBytes = [NSMutableDictionary dictionary];
     self.lastSpeed = [NSMutableDictionary dictionary];
     self.hlsCancelled = [NSMutableSet set];
+    self.jobWKDownloadKey = [NSMutableDictionary dictionary];
+    self.wkDownloadJobMap = [NSMutableDictionary dictionary];
 
     NSDictionary *savedMeta = [[NSUserDefaults standardUserDefaults] dictionaryForKey:kJobMetaDefaultsKey];
     if (savedMeta) {
@@ -1779,38 +1783,27 @@ static NSString *const kVDPlayerUA =
         if ([self activeTab].URL.absoluteString) {
             [req setValue:[self activeTab].URL.absoluteString forHTTPHeaderField:@"Referer"];
         }
-        __weak typeof(self) weakSelf = self;
-        WKHTTPCookieStore *store = WKWebsiteDataStore.defaultDataStore.httpCookieStore;
-        [store getAllCookies:^(NSArray<NSHTTPCookie *> *cookies) {
-            __strong typeof(self) self2 = weakSelf;
-            if (!self2) return;
-            NSMutableArray<NSString *> *parts = [NSMutableArray array];
-            NSString *host = url.host ?: @"";
-            for (NSHTTPCookie *c in cookies) {
-                if (!c.name.length || !c.value.length) continue;
-                NSString *domain = c.domain ?: @"";
-                if (host.length && domain.length) {
-                    NSString *trim = [domain hasPrefix:@"."] ? [domain substringFromIndex:1] : domain;
-                    if (![host hasSuffix:trim] && ![host isEqualToString:trim]) continue;
+        WKWebView *wv = [self activeTab] ?: self.extractWeb;
+        if (wv && [wv respondsToSelector:@selector(startDownloadUsingRequest:completionHandler:)]) {
+            __weak typeof(self) weakSelf = self;
+            [wv startDownloadUsingRequest:req completionHandler:^(WKDownload *download) {
+                __strong typeof(self) self2 = weakSelf;
+                if (!self2) return;
+                if (!download) {
+                    [self2 localPushLog:[NSString stringWithFormat:@"dl: wkdownload nil id=%@", jobId]];
+                    [self2 sendToChrome:@{ @"source": @"vd-native", @"type": @"download-progress", @"payload": @{ @"id": jobId, @"status": @"error", @"error": @"Could not start download" } }];
+                    return;
                 }
-                [parts addObject:[NSString stringWithFormat:@"%@=%@", c.name, c.value]];
-            }
-            if (parts.count) {
-                [req setValue:[parts componentsJoinedByString:@"; "] forHTTPHeaderField:@"Cookie"];
-            }
-            dispatch_async(dispatch_get_main_queue(), ^{
-                NSURLSessionDownloadTask *t = [self2.downloadSession downloadTaskWithRequest:req];
-                t.taskDescription = jobId;
-                self2.taskJobMap[@(t.taskIdentifier)] = jobId;
-                self2.jobTaskMap[jobId] = t;
-                self2.lastTickAt[jobId] = nil;
-                self2.lastTickBytes[jobId] = nil;
-                self2.lastSpeed[jobId] = nil;
-                [self2 localPushLog:[NSString stringWithFormat:@"dl: task started id=%@ ext=%@ hasResume=NO cookies=%lu", jobId, useExt, (unsigned long)parts.count]];
-                [t resume];
-            });
-        }];
-        return;
+                download.delegate = self2;
+                NSNumber *key = @((uintptr_t)download);
+                self2.wkDownloadJobMap[key] = jobId;
+                self2.jobWKDownloadKey[jobId] = key;
+                [self2 localPushLog:[NSString stringWithFormat:@"dl: wkdownload started id=%@ ext=%@", jobId, useExt]];
+            }];
+            return;
+        }
+        NSURLSessionDownloadTask *t = [self.downloadSession downloadTaskWithRequest:req];
+        task = t;
     }
 
     task.taskDescription = jobId;   // survives relaunch for rehydration
@@ -2071,6 +2064,59 @@ static NSString *const kVDPlayerUA =
             app.backgroundSessionCompletionHandler = nil;
         }
     });
+}
+
+
+#pragma mark - WKDownloadDelegate
+
+- (NSString *)vd_jobIdForDownload:(WKDownload *)download {
+    if (!download) return nil;
+    NSNumber *key = @((uintptr_t)download);
+    return self.wkDownloadJobMap[key];
+}
+
+- (void)vd_cleanupWKDownload:(WKDownload *)download jobId:(NSString *)jobId {
+    NSNumber *key = @((uintptr_t)download);
+    if (key) [self.wkDownloadJobMap removeObjectForKey:key];
+    if (jobId) [self.jobWKDownloadKey removeObjectForKey:jobId];
+}
+
+- (void)download:(WKDownload *)download decideDestinationUsingResponse:(NSURLResponse *)response suggestedFilename:(NSString *)suggestedFilename completionHandler:(void (^)(NSURL * _Nullable destination))completionHandler {
+    NSString *jobId = [self vd_jobIdForDownload:download];
+    if (!jobId) { completionHandler(nil); return; }
+    NSString *ext = [self extensionForJob:jobId];
+    NSString *filename = [NSString stringWithFormat:@"%@.%@", jobId, ext.length ? ext : @"mp4"];
+    NSString *destPath = [[self privateDownloadDirectory] stringByAppendingPathComponent:filename];
+    if ([NSFileManager.defaultManager fileExistsAtPath:destPath]) {
+        [NSFileManager.defaultManager removeItemAtPath:destPath error:nil];
+    }
+    long long expected = response.expectedContentLength;
+    [self localPushLog:[NSString stringWithFormat:@"dl: wkdownload dest id=%@ expected=%lld name=%@", jobId, expected, suggestedFilename ?: @""]];
+    completionHandler([NSURL fileURLWithPath:destPath]);
+}
+
+- (void)downloadDidFinish:(WKDownload *)download {
+    NSString *jobId = [self vd_jobIdForDownload:download];
+    if (!jobId) return;
+    NSString *ext = [self extensionForJob:jobId];
+    NSString *destPath = [[self privateDownloadDirectory] stringByAppendingPathComponent:[NSString stringWithFormat:@"%@.%@", jobId, ext.length ? ext : @"mp4"]];
+    unsigned long long fileSize = 0;
+    NSDictionary *attrs = [NSFileManager.defaultManager attributesOfItemAtPath:destPath error:nil];
+    fileSize = [attrs fileSize];
+    [self localPushLog:[NSString stringWithFormat:@"dl: wkdownload complete id=%@ bytes=%llu", jobId, fileSize]];
+    [self vd_cleanupWKDownload:download jobId:jobId];
+    [self clearJobTracking:jobId];
+    [self sendToChrome:@{ @"source": @"vd-native", @"type": @"download-progress", @"payload": @{ @"id": jobId, @"status": @"complete", @"filePath": destPath, @"receivedBytes": @(fileSize), @"totalBytes": @(fileSize) } }];
+    [self sendStorageInfo];
+}
+
+- (void)download:(WKDownload *)download didFailWithError:(NSError *)error resumeData:(NSData *)resumeData {
+    NSString *jobId = [self vd_jobIdForDownload:download];
+    if (!jobId) return;
+    [self localPushLog:[NSString stringWithFormat:@"dl: wkdownload failed id=%@ err=%@", jobId, error.localizedDescription ?: @"unknown"]];
+    [self vd_cleanupWKDownload:download jobId:jobId];
+    [self clearJobTracking:jobId];
+    [self sendToChrome:@{ @"source": @"vd-native", @"type": @"download-progress", @"payload": @{ @"id": jobId, @"status": @"error", @"error": error.localizedDescription ?: @"Download failed" } }];
 }
 
 #pragma mark - Share & Export (Q042, Q070)
