@@ -178,10 +178,13 @@ static NSInteger const kVDLocalAPIPort = 8123;
         [self.jobMetaMap addEntriesFromDictionary:savedMeta];
     }
 
-    // Background session configuration for continuous downloads (Q020)
-    NSURLSessionConfiguration *config = [NSURLSessionConfiguration backgroundSessionConfigurationWithIdentifier:kBackgroundSessionID];
+    // Foreground session for downloads (more compatible with signed media URLs;
+    // background session caused 403 on googlevideo direct downloads).
+    NSURLSessionConfiguration *config = [NSURLSessionConfiguration defaultSessionConfiguration];
     config.allowsCellularAccess = YES;
-    // Rebind surviving background tasks after relaunch so progress and file
+    config.HTTPShouldSetCookies = YES;
+    config.HTTPCookieAcceptPolicy = NSHTTPCookieAcceptPolicyAlways;
+    // Rebind surviving tasks after relaunch so progress and file
     // moves keep working (D048 rehydration).
     __weak typeof(self) weakSelf = self;
     self.downloadSession = [NSURLSession sessionWithConfiguration:config
