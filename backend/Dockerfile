@@ -1,7 +1,7 @@
 ﻿FROM python:3.12-slim
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    ffmpeg nodejs npm curl ca-certificates \
+    ffmpeg nodejs npm curl ca-certificates unzip \
   && rm -rf /var/lib/apt/lists/*
 
 # deno for yt-dlp-ejs solver
