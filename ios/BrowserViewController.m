@@ -1,6 +1,11 @@
 #import "BrowserViewController.h"
 #import "AppDelegate.h"
 #import <QuartzCore/QuartzCore.h>
+#import <sys/socket.h>
+#import <sys/time.h>
+#import <unistd.h>
+#import <netinet/in.h>
+#import <arpa/inet.h>
 
 static NSString *const kVDHandler = @"vd";
 static const NSInteger kMaxTabs = 10;          // Q016
@@ -12,6 +17,9 @@ static NSString *const kBackgroundSessionID = @"com.maurinex.videodownloader.bg"
 static NSString *const kSafariDesktopUA =
     @"Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 "
     @"(KHTML, like Gecko) Version/17.7 Safari/605.1.15";
+// In-app local debug API port (PC <-> iPad over the LAN). GET /state, GET /logs,
+// POST /log, POST /eval, POST /navigate.
+static NSInteger const kVDLocalAPIPort = 8123;
 
 @interface BrowserViewController () <WKNavigationDelegate, WKScriptMessageHandler, NSURLSessionDownloadDelegate>
 @property (nonatomic, strong) NSMutableArray<WKWebView *> *tabs;
@@ -106,12 +114,30 @@ static NSString *const kSafariDesktopUA =
 @property (nonatomic, assign) CGFloat fabOffsetY;
 @property (nonatomic, assign) CGPoint fabDragOrigin;
 @property (nonatomic, assign) BOOL fabMoved;
+// In-app loopback debug API (tiny socket server so a PC-side client can read
+// state / push logs / eval JS in the packaged app over the LAN).
+@property (nonatomic, strong) NSThread *localServerThread;
+@property (nonatomic, assign) int localServerFd;
+@property (nonatomic, assign) BOOL localServerStopped;
+@property (nonatomic, strong) NSMutableArray<NSString *> *nativeLogs;
+// Pending /eval round-trip: fd + serialized response written when the page
+// call's promise resolves.
+@property (nonatomic, assign) int localEvalFd;
 - (void)setupRailAndFab;
 - (void)hideRail;
 - (void)showRail;
 - (void)bringRailToFront;
 - (void)applyRailState:(NSDictionary *)payload;
 - (void)refreshRailChrome;
+- (void)startLocalAPI;
+- (void)stopLocalAPI;
+- (void)localServerLoop:(NSThread *)thread;
+- (void)localServeClientFd:(int)clientFd;
+- (void)localWriteResponse:(int)fd status:(NSString *)status body:(NSData *)body;
+- (void)localHandleMethod:(NSString *)method path:(NSString *)path body:(NSString *)body;
+- (void)localEvalInWebView:(WKWebView *)web code:(NSString *)code;
+- (NSDictionary *)localStateJSON;
+- (void)localPushLog:(NSString *)msg;
 + (UIBezierPath *)globeIconPath;
 + (UIBezierPath *)railDownloadIconPath;
 + (UIBezierPath *)libraryIconPath;
@@ -174,6 +200,7 @@ static NSString *const kSafariDesktopUA =
     [self setupBrowsingTab];
     [self setupChrome];
     [self setupRailAndFab];
+    [self startLocalAPI];
 }
 
 #pragma mark - Setup
@@ -1810,6 +1837,222 @@ static NSString *const kVDPlayerUA =
     }];
 }
 
+#pragma mark - In-app local debug API (loopback server for the PC-side client)
+
+- (void)startLocalAPI {
+    if (self.localServerThread) return;
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (fd < 0) { NSLog(@"[vd] local api: socket() failed"); return; }
+    int one = 1;
+    setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+    struct sockaddr_in addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    addr.sin_port = htons((uint16_t)kVDLocalAPIPort;
+    if (bind(fd, (struct sockaddr *)&addr, sizeof(addr)) < 0) { close(fd); return; }
+    if (listen(fd, 8) < 0) { close(fd); return; }
+    struct timeval tv;
+    tv.tv_sec = 0;
+    tv.tv_usec = 500000;
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    self.localServerFd = fd;
+    self.localServerStopped = NO;
+    self.nativeLogs = [NSMutableArray array];
+    NSThread *t = [[NSThread alloc] initWithTarget:self
+                                          selector:@selector(localServerLoop:)
+                                          argument:(id)fd
+                                     retainPlaceholders:NO];
+    [t start];
+    self.localServerThread = t;
+}
+
+- (void)stopLocalAPI {
+    self.localServerStopped = YES;
+    int fd = self.localServerFd;
+    self.localServerFd = -1;
+    if (fd >= 0) close(fd);
+}
+
+- (void)localServerLoop:(NSThread *)thread {
+    (void)thread;
+    @autoreleasepool {
+        while (YES) {
+            int client = accept(self.localServerFd, NULL, NULL);
+            if (client < 0) {
+                if (self.localServerStopped) break;
+                continue;
+            }
+            [self localServeClientFd:client];
+            close(client);
+        }
+    }
+}
+
+- (void)localServeClientFd:(int)clientFd {
+    NSMutableData *buf = [NSMutableData dataWithCapacity:1024];
+    BOOL settled = NO;
+    while (!settled) {
+        char tmp[4096];
+        ssize_t n = recv(clientFd, tmp, sizeof(tmp), 0);
+        if (n <= 0) break;
+        [buf appendBytes:tmp length:(NSUInteger)n];
+        NSString *s = [[NSString alloc] initWithData:buf encoding:NSUTF8StringEncoding];
+        if (!s) break;
+        NSString *crlf = [NSString stringWithFormat:@"%c%c", (unichar)13, (unichar)10];
+        NSRange sep = [s rangeOfString:[crlf stringByAppendingString:crlf]];
+        if (sep.location == NSNotFound) continue;
+        NSUInteger headerEnd = sep.location + sep.length;
+        NSString *head = [s substringToIndex:headerEnd];
+        NSArray *lines = [head componentsSeparatedByString:crlf];
+        NSString *requestLine = lines[0];
+        NSArray *tokens = [requestLine componentsSeparatedByCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+        NSString *method = tokens.count > 0 ? tokens[0] : @"";
+        NSString *path = tokens.count > 1 ? tokens[1] : @"";
+        NSUInteger contentLength = 0;
+        for (NSUInteger i = 1; i < lines.count; i++) {
+            NSString *line = lines[i];
+            if (line.length == 0) break;
+            NSRange colon = [line rangeOfString:@":"];
+            if (colon.location == NSNotFound) continue;
+            NSString *key = [[line substringToIndex:colon.location] lowercaseString];
+            if (![key isEqualToString:@"content-length"]) continue;
+            NSString *val = [[line substringFromIndex:colon.location + 1] stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+            contentLength = [(NSNumber *)@([val integerValue]) unsignedIntegerValue];
+        }
+        if (buf.length < headerEnd + contentLength) continue;
+        NSData *bodyData = contentLength > 0 ? [buf subdataWithRange:NSMakeRange(headerEnd, contentLength)] : nil;
+        NSString *bodyStr = bodyData ? [[NSString alloc] initWithData:bodyData encoding:NSUTF8StringEncoding] : nil;
+        if ([method isEqualToString:@"POST"] && [path isEqualToString:@"/eval"]) {
+            self.localEvalFd = clientFd;
+        }
+        NSDictionary *resp = [self localHandleMethod:method path:path body:bodyStr];
+        if (!resp) return;
+        NSData *jsonData = [NSJSONSerialization dataWithJSONObject:resp[@"json"] options:0 error:NULL];
+        [self localWriteResponse:clientFd status:resp[@"status"] body:jsonData];
+        settled = YES;
+    }
+}
+
+- (void)localWriteResponse:(int)fd status:(NSString *)status body:(NSData *)body {
+    NSMutableString *r = [NSMutableString string];
+    NSString *crlf = [NSString stringWithFormat:@"%c%c", (unichar)13, (unichar)10];
+    [r appendString:[NSString stringWithFormat:@"HTTP/1.1 %@", status]];
+    [r appendString:crlf];
+    [r appendString:@"Content-Type: application/json"];
+    [r appendString:crlf];
+    [r appendString:[NSString stringWithFormat:@"Content-Length: %lu", (unsigned long)body.length]];
+    [r appendString:crlf];
+    [r appendString:@"Connection: close"];
+    [r appendString:crlf];
+    [r appendString:crlf];
+    if (body.length > 0) [r appendData:body];
+    NSData *d = [r dataUsingEncoding:NSUTF8StringEncoding];
+    if (d.length > 0) write(fd, d.bytes, (size_t)d.length);
+}
+
+- (NSDictionary *)localStateJSON {
+    WKWebView *web = [self activeTab];
+    return @{
+        @"ok": @YES,
+        @"tabCount": [NSNumber numberWithInteger:[self.tabs count]],
+        @"activeTabIndex": [NSNumber numberWithInteger:self.activeTabIndex],
+        @"activeTabUrl": web.URL.absoluteString ?: @"",
+        @"extractReady": [NSNumber numberWithBool:self.extractReady],
+        @"analyzeVia": self.analyzeVia ?: @"",
+        @"logs": self.nativeLogs ?: [NSArray array]
+    };
+}
+
+- (void)localPushLog:(NSString *)msg {
+    if (msg.length > 600) msg = [msg substringToIndex:600];
+    if (msg.length == 0) return;
+    [self.nativeLogs addObject:msg];
+    if (self.nativeLogs.count > 200) [self.nativeLogs removeObjectAtIndex:0];
+    NSLog(@"[vd] %@", msg);
+}
+
+- (NSDictionary *)localHandleMethod:(NSString *)method path:(NSString *)path body:(NSString *)body {
+    if ([method isEqualToString:@"GET"]) {
+        if ([path isEqualToString:@"/state"]) {
+            return @{ @"status": @"200 OK", @"json": [self localStateJSON] };
+        }
+        if ([path isEqualToString:@"/logs"]) {
+            return @{
+                @"status": @"200 OK",
+                @"json": @{ @"logs": self.nativeLogs ?: [NSArray array] }
+            };
+        }
+        return @{ @"status": @"404 Not Found", @"json": @{ @"error": @"not_found" } };
+    }
+    if ([method isEqualToString:@"POST"]) {
+        if ([path isEqualToString:@"/log"]) {
+            if (body.length) [self localPushLog:body];
+            return @{ @"status": @"200 OK", @"json": @{ @"ok": @YES } };
+        }
+        if ([path isEqualToString:@"/eval"]) {
+            NSString *code = nil;
+            if (body.length) {
+                NSData *bd = [body dataUsingEncoding:NSUTF8StringEncoding];
+                if (bd) {
+                    id parsed = [NSJSONSerialization JSONObjectWithJSONObject:bd options:0 error:NULL];
+                    if ([parsed isKindOfClass:NSDictionary.class]) code = parsed[@"js"];
+                }
+            }
+            [self localEvalInWebView:[self activeTab] code:code];
+            return nil;
+        }
+        if ([path isEqualToString:@"/navigate"]) {
+            if (body.length) {
+                NSData *bd = [body dataUsingEncoding:NSUTF8StringEncoding];
+                if (bd) {
+                    id parsed = [NSJSONSerialization JSONObjectWithJSONObject:bd options:0 error:NULL];
+                    if ([parsed isKindOfClass:NSDictionary.class]) {
+                        NSString *url = parsed[@"url"];
+                        if ([url isKindOfClass:NSString.class] && [url length]) {
+                            NSURL *u = [NSURL URLWithString:url];
+                            if (u) {
+                                dispatch_async(dispatch_get_main_queue(), ^{
+                                    [[self activeTab] loadRequest:[NSURLRequest requestWithURL:u]];
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+            return @{ @"status": @"200 OK", @"json": @{ @"ok": @YES } };
+        }
+    }
+    return @{ @"status": @"404 Not Found", @"json": @{ @"error": @"not_found" } };
+}
+
+- (void)localEvalInWebView:(WKWebView *)web code:(NSString *)code {
+    NSString *evalScript = @"const fn = (src) => eval(src); return await fn(code);";
+    NSString *codeArg = code ? code : @"";
+    if (!web) {
+        NSData *jsonData = [NSJSONSerialization dataWithJSONObject:@{@"ok": @NO, @"error": @"no_active_tab"} options:0 error:NULL];
+        [self localWriteResponse:self.localEvalFd status:@"200 OK" body:jsonData];
+        return;
+    }
+    __weak typeof(self) weakSelf = self;
+    [web callAsyncJavaScript:evalScript
+               arguments:@{@"code": codeArg}
+                 inFrame:nil
+           inContentWorld:WKContentWorld.pageWorld
+        completionHandler:^(id result, NSError *error) {
+            __strong typeof(self) strongSelf = weakSelf;
+            if (!strongSelf) return;
+            (void)error;
+            NSMutableDictionary *json = [NSMutableDictionary dictionary];
+            json[@"ok"] = @YES;
+            id val = result;
+            if (!val) val = [NSNull null];
+            json[@"result"] = val;
+            NSData *jsonData = [NSJSONSerialization dataWithJSONObject:json options:0 error:NULL];
+            [strongSelf localWriteResponse:strongSelf.localEvalFd status:@"200 OK" body:jsonData];
+        }];
+}
+
 #pragma mark - chrome -> native
 
 - (void)userContentController:(WKUserContentController *)controller
@@ -1919,6 +2162,10 @@ static NSString *const kVDPlayerUA =
         [self exportAllFiles];
     } else if ([type isEqualToString:@"clearBrowsingData"]) {
         [self clearBrowsingData];
+    } else if ([type isEqualToString:@"log"]) {
+        // Debug log push from the web UI (bridge.debugLog) or the PC-side client.
+        NSString *msg = [payload[@"msg"] isKindOfClass:NSString.class] ? payload[@"msg"] : nil;
+        [self localPushLog:msg];
     }
 }
 
