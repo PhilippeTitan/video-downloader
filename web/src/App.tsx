@@ -1846,10 +1846,24 @@ export default class App extends React.Component<{}, AppState> {
     // URL, so use it. `/api/stream-url` cannot work on device (no HTTP server
     // in the .ipa) and `video.url` is only the watch page — handing that to
     // the shell downloads HTML, not media.
+    // YouTube: download via our Render extractor backend (handles n/PO/SABR/mux).
+    // Non-YouTube direct URLs still use the resolved stream URL.
     let streamUrl = f.url || ''
     let streamExt = f.ext || ''
-    if (!streamUrl && video?.url && (video.url.includes('youtube.com') || video.url.includes('youtu.be'))) {
-      // Last resort: re-resolve through the shell (URLs expire after ~6h).
+    const isYouTube = !!(video?.url && (video.url.includes('youtube.com') || video.url.includes('youtu.be')))
+    if (isYouTube) {
+      const backend = 'https://video-downloader-extractor.onrender.com'
+      const h = ((f as any).height as number) || 0
+      let fmt = 'best[ext=mp4]/best'
+      if (isAudio) fmt = 'bestaudio[ext=m4a]/bestaudio/best'
+      else if (h >= 1080) fmt = 'bestvideo[height<=1080][ext=mp4]+bestaudio[ext=m4a]/best[height<=1080][ext=mp4]/best'
+      else if (h >= 720) fmt = 'bestvideo[height<=720][ext=mp4]+bestaudio[ext=m4a]/best[height<=720][ext=mp4]/best'
+      else if (h >= 480) fmt = 'bestvideo[height<=480][ext=mp4]+bestaudio[ext=m4a]/best[height<=480][ext=mp4]/best'
+      else if (h > 0) fmt = 'bestvideo[height<=' + h + '][ext=mp4]+bestaudio[ext=m4a]/best[height<=' + h + '][ext=mp4]/best'
+      streamUrl = backend + '/download?url=' + encodeURIComponent(video!.url) + '&format=' + encodeURIComponent(fmt)
+      streamExt = isAudio ? 'm4a' : 'mp4'
+    } else if (!streamUrl && video?.url) {
+      // Last resort for non-YT: re-resolve through the shell.
       const player = await requestAnalysis(video.url)
       const match = extractFormats(player?.streamingData).find((x) => x.id === f.id)
       if (match?.url) {
