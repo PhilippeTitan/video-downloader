@@ -6,6 +6,8 @@
 #import <unistd.h>
 #import <netinet/in.h>
 #import <arpa/inet.h>
+#import <ifaddrs.h>
+#import <errno.h>
 
 static NSString *const kVDHandler = @"vd";
 static const NSInteger kMaxTabs = 10;          // Q016
@@ -122,6 +124,11 @@ static NSInteger const kVDLocalAPIPort = 8123;
 // Pending /eval round-trip: fd + serialized response written when the page
 // call's promise resolves.
 @property (nonatomic, assign) int localEvalFd;
+// On-device debug terminal overlay (so logs are visible without a PC link).
+@property (nonatomic, strong) UIView *debugPanel;
+@property (nonatomic, strong) UITextView *debugTextView;
+@property (nonatomic, strong) UIButton *debugToggleBtn;
+@property (nonatomic, assign) BOOL debugVisible;
 - (void)setupRailAndFab;
 - (void)hideRail;
 - (void)showRail;
@@ -136,6 +143,10 @@ static NSInteger const kVDLocalAPIPort = 8123;
 - (void)localEvalInWebView:(WKWebView *)web code:(NSString *)code;
 - (NSDictionary *)localStateJSON;
 - (void)localPushLog:(NSString *)msg;
+- (void)setupDebugConsole;
+- (void)toggleDebugConsole;
+- (void)refreshDebugConsole;
+- (NSString *)localDeviceIP;
 + (UIBezierPath *)globeIconPath;
 + (UIBezierPath *)railDownloadIconPath;
 + (UIBezierPath *)libraryIconPath;
@@ -198,6 +209,7 @@ static NSInteger const kVDLocalAPIPort = 8123;
     [self setupBrowsingTab];
     [self setupChrome];
     [self setupRailAndFab];
+    [self setupDebugConsole];
     [self startLocalAPI];
 }
 
@@ -605,6 +617,8 @@ static UIColor *VDHexRGBA(unsigned hex, CGFloat a) {
     if (self.rail) [self.view bringSubviewToFront:self.rail];
     if (self.railHandle) [self.view bringSubviewToFront:self.railHandle];
     if (self.fab) [self.view bringSubviewToFront:self.fab];
+    if (self.debugPanel && !self.debugPanel.hidden) [self.view bringSubviewToFront:self.debugPanel];
+    if (self.debugToggleBtn) [self.view bringSubviewToFront:self.debugToggleBtn];
 }
 
 /** Rail state pushed by the web UI (`sendNativeAction('rail', ...)`). */
@@ -929,6 +943,7 @@ static NSString *const kVDPlayerUA =
  */
 - (void)analyzeURLString:(NSString *)urlString requestId:(NSString *)requestId {
     NSString *videoId = VDVideoIdFromURL(urlString);
+    [self localPushLog:[NSString stringWithFormat:@"analyze: req=%@ videoId=%@ url=%@", requestId ?: @"?", videoId ?: @"(none)", urlString ?: @""]];
     if (!videoId.length) {
         // Not a YouTube watchable URL — the UI falls back to treating the
         // link as a direct media stream.
@@ -1172,6 +1187,7 @@ static NSString *const kVDPlayerUA =
         via = [NSString stringWithFormat:@"native after %@", self.analyzePageStatus];
     }
     if (via.length) payload[@"via"] = via;
+    [self localPushLog:[NSString stringWithFormat:@"analyze: result req=%@ ok=%@ status=%@ via=%@", requestId, ok ? @"YES" : @"NO", status ?: @"(nil)", via ?: @"(nil)"]];
     if (details) payload[@"videoDetails"] = details;
     if (streaming) payload[@"streamingData"] = streaming;
     [self sendToChrome:@{
@@ -1835,12 +1851,109 @@ static NSString *const kVDPlayerUA =
     }];
 }
 
+#pragma mark - On-device debug console
+
+- (void)setupDebugConsole {
+    UIButton *btn = [UIButton buttonWithType:UIButtonTypeSystem];
+    btn.frame = CGRectMake(self.view.bounds.size.width - 62, self.view.bounds.size.height - 140, 52, 34);
+    btn.autoresizingMask = UIViewAutoresizingFlexibleLeftMargin | UIViewAutoresizingFlexibleTopMargin;
+    btn.backgroundColor = [UIColor colorWithWhite:0.08 alpha:0.88];
+    btn.layer.cornerRadius = 10;
+    btn.layer.borderWidth = 1;
+    btn.layer.borderColor = [UIColor colorWithWhite:1 alpha:0.18].CGColor;
+    [btn setTitle:@"DBG" forState:UIControlStateNormal];
+    [btn setTitleColor:[UIColor colorWithRed:0.6 green:1.0 blue:0.6 alpha:1] forState:UIControlStateNormal];
+    btn.titleLabel.font = [UIFont monospacedSystemFontOfSize:13 weight:UIFontWeightBold];
+    [btn addTarget:self action:@selector(toggleDebugConsole) forControlEvents:UIControlEventTouchUpInside];
+    [self.view addSubview:btn];
+    self.debugToggleBtn = btn;
+
+    CGFloat h = self.view.bounds.size.height * 0.45;
+    UIView *panel = [[UIView alloc] initWithFrame:CGRectMake(10, self.view.bounds.size.height - h - 10, self.view.bounds.size.width - 20, h)];
+    panel.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleTopMargin;
+    panel.backgroundColor = [UIColor colorWithWhite:0.04 alpha:0.94];
+    panel.layer.cornerRadius = 14;
+    panel.layer.borderWidth = 1;
+    panel.layer.borderColor = [UIColor colorWithWhite:1 alpha:0.14].CGColor;
+    panel.hidden = YES;
+    [self.view addSubview:panel];
+    self.debugPanel = panel;
+
+    UILabel *title = [[UILabel alloc] initWithFrame:CGRectMake(14, 10, 200, 20)];
+    title.text = @"DEBUG TERMINAL";
+    title.textColor = [UIColor colorWithRed:0.7 green:1.0 blue:0.7 alpha:1];
+    title.font = [UIFont monospacedSystemFontOfSize:12 weight:UIFontWeightBold];
+    [panel addSubview:title];
+
+    UIButton *copyBtn = [UIButton buttonWithType:UIButtonTypeSystem];
+    copyBtn.frame = CGRectMake(panel.bounds.size.width - 150, 6, 60, 28);
+    copyBtn.autoresizingMask = UIViewAutoresizingFlexibleLeftMargin;
+    [copyBtn setTitle:@"Copy" forState:UIControlStateNormal];
+    [copyBtn setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
+    copyBtn.titleLabel.font = [UIFont systemFontOfSize:13 weight:UIFontWeightSemibold];
+    [copyBtn addTarget:self action:@selector(copyDebugConsole) forControlEvents:UIControlEventTouchUpInside];
+    [panel addSubview:copyBtn];
+
+    UIButton *clearBtn = [UIButton buttonWithType:UIButtonTypeSystem];
+    clearBtn.frame = CGRectMake(panel.bounds.size.width - 86, 6, 60, 28);
+    clearBtn.autoresizingMask = UIViewAutoresizingFlexibleLeftMargin;
+    [clearBtn setTitle:@"Clear" forState:UIControlStateNormal];
+    [clearBtn setTitleColor:[UIColor colorWithRed:1 green:0.7 blue:0.7 alpha:1] forState:UIControlStateNormal];
+    clearBtn.titleLabel.font = [UIFont systemFontOfSize:13 weight:UIFontWeightSemibold];
+    [clearBtn addTarget:self action:@selector(clearDebugConsole) forControlEvents:UIControlEventTouchUpInside];
+    [panel addSubview:clearBtn];
+
+    UITextView *tv = [[UITextView alloc] initWithFrame:CGRectMake(10, 36, panel.bounds.size.width - 20, panel.bounds.size.height - 46)];
+    tv.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+    tv.editable = NO;
+    tv.selectable = YES;
+    tv.backgroundColor = [UIColor clearColor];
+    tv.textColor = [UIColor colorWithRed:0.78 green:1.0 blue:0.78 alpha:1];
+    tv.font = [UIFont monospacedSystemFontOfSize:11 weight:UIFontWeightRegular];
+    tv.text = @"(no logs yet)\n";
+    [panel addSubview:tv];
+    self.debugTextView = tv;
+
+    [self localPushLog:[NSString stringWithFormat:@"debug console ready  deviceIP=%@", [self localDeviceIP]]];
+}
+
+- (void)toggleDebugConsole {
+    self.debugVisible = !self.debugVisible;
+    self.debugPanel.hidden = !self.debugVisible;
+    if (self.debugVisible) {
+        [self.view bringSubviewToFront:self.debugPanel];
+        [self.view bringSubviewToFront:self.debugToggleBtn];
+        [self refreshDebugConsole];
+    }
+}
+
+- (void)refreshDebugConsole {
+    if (!self.debugTextView) return;
+    NSString *text = [self.nativeLogs componentsJoinedByString:@"\n"];
+    if (text.length == 0) text = @"(no logs yet)";
+    self.debugTextView.text = text;
+    if (self.debugVisible) {
+        NSRange bottom = NSMakeRange(self.debugTextView.text.length > 0 ? self.debugTextView.text.length - 1 : 0, 1);
+        [self.debugTextView scrollRangeToVisible:bottom];
+    }
+}
+
+- (void)copyDebugConsole {
+    UIPasteboard.generalPasteboard.string = self.debugTextView.text ?: @"";
+    [self localPushLog:@"debug: logs copied to clipboard"];
+}
+
+- (void)clearDebugConsole {
+    [self.nativeLogs removeAllObjects];
+    [self refreshDebugConsole];
+}
+
 #pragma mark - In-app local debug API (loopback server for the PC-side client)
 
 - (void)startLocalAPI {
-    if (self.localServerFd >= 0) return;
+    if (self.localServerFd > 0) return;
     int fd = socket(AF_INET, SOCK_STREAM, 0);
-    if (fd < 0) { NSLog(@"[vd] local api: socket() failed"); return; }
+    if (fd < 0) { [self localPushLog:[NSString stringWithFormat:@"api: socket() failed errno=%d", errno]]; return; }
     int one = 1;
     setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
     struct sockaddr_in addr;
@@ -1850,15 +1963,24 @@ static NSString *const kVDPlayerUA =
     // device's IP). Loopback-only would make it unreachable from the PC.
     addr.sin_addr.s_addr = htonl(INADDR_ANY);
     addr.sin_port = htons((uint16_t)kVDLocalAPIPort);
-    if (bind(fd, (struct sockaddr *)&addr, sizeof(addr)) < 0) { close(fd); return; }
-    if (listen(fd, 8) < 0) { close(fd); return; }
+    if (bind(fd, (struct sockaddr *)&addr, sizeof(addr)) < 0) {
+        [self localPushLog:[NSString stringWithFormat:@"api: bind :%ld failed errno=%d", (long)kVDLocalAPIPort, errno]];
+        close(fd);
+        return;
+    }
+    if (listen(fd, 8) < 0) {
+        [self localPushLog:[NSString stringWithFormat:@"api: listen failed errno=%d", errno]];
+        close(fd);
+        return;
+    }
     struct timeval tv;
     tv.tv_sec = 0;
     tv.tv_usec = 500000;
     setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
     self.localServerFd = fd;
     self.localServerStopped = NO;
-    self.nativeLogs = [NSMutableArray array];
+    if (!self.nativeLogs) self.nativeLogs = [NSMutableArray array];
+    [self localPushLog:[NSString stringWithFormat:@"api: listening on 0.0.0.0:%ld  deviceIP=%@", (long)kVDLocalAPIPort, [self localDeviceIP]]];
     dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
         while (YES) {
             int client = accept(self.localServerFd, NULL, NULL);
@@ -1899,6 +2021,7 @@ static NSString *const kVDPlayerUA =
         NSArray *tokens = [requestLine componentsSeparatedByCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
         NSString *method = tokens.count > 0 ? tokens[0] : @"";
         NSString *path = tokens.count > 1 ? tokens[1] : @"";
+        [self localPushLog:[NSString stringWithFormat:@"api: %@ %@", method, path]];
         NSUInteger contentLength = 0;
         for (NSUInteger i = 1; i < lines.count; i++) {
             NSString *line = lines[i];
@@ -1944,10 +2067,34 @@ static NSString *const kVDPlayerUA =
     if (d.length > 0) write(fd, d.bytes, (size_t)d.length);
 }
 
+- (NSString *)localDeviceIP {
+    struct ifaddrs *interfaces = NULL;
+    NSString *result = @"(unknown)";
+    if (getifaddrs(&interfaces) == 0) {
+        struct ifaddrs *temp = interfaces;
+        while (temp != NULL) {
+            if (temp->ifa_addr && temp->ifa_addr->sa_family == AF_INET) {
+                NSString *name = [NSString stringWithUTF8String:temp->ifa_name];
+                if ([name isEqualToString:@"en0"]) {
+                    char buf[INET_ADDRSTRLEN];
+                    struct sockaddr_in *a = (struct sockaddr_in *)temp->ifa_addr;
+                    if (inet_ntop(AF_INET, &a->sin_addr, buf, sizeof(buf))) {
+                        result = [NSString stringWithUTF8String:buf];
+                    }
+                }
+            }
+            temp = temp->ifa_next;
+        }
+        freeifaddrs(interfaces);
+    }
+    return result;
+}
+
 - (NSDictionary *)localStateJSON {
     WKWebView *web = [self activeTab];
     return @{
         @"ok": @YES,
+        @"deviceIP": [self localDeviceIP],
         @"tabCount": [NSNumber numberWithInteger:[self.tabs count]],
         @"activeTabIndex": [NSNumber numberWithInteger:self.activeTabIndex],
         @"activeTabUrl": web.URL.absoluteString ?: @"",
@@ -1960,9 +2107,16 @@ static NSString *const kVDPlayerUA =
 - (void)localPushLog:(NSString *)msg {
     if (msg.length > 600) msg = [msg substringToIndex:600];
     if (msg.length == 0) return;
-    [self.nativeLogs addObject:msg];
-    if (self.nativeLogs.count > 200) [self.nativeLogs removeObjectAtIndex:0];
-    NSLog(@"[vd] %@", msg);
+    void (^work)(void) = ^{
+        if (!self.nativeLogs) self.nativeLogs = [NSMutableArray array];
+        NSString *line = [NSString stringWithFormat:@"[%@] %@", [NSDateFormatter localizedStringFromDate:[NSDate date] dateStyle:NSDateFormatterNoStyle timeStyle:NSDateFormatterMediumStyle], msg];
+        [self.nativeLogs addObject:line];
+        if (self.nativeLogs.count > 300) [self.nativeLogs removeObjectAtIndex:0];
+        NSLog(@"[vd] %@", msg);
+        [self refreshDebugConsole];
+    };
+    if ([NSThread isMainThread]) work();
+    else dispatch_async(dispatch_get_main_queue(), work);
 }
 
 - (NSDictionary *)localHandleMethod:(NSString *)method path:(NSString *)path body:(NSString *)body {
