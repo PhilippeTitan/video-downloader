@@ -14,18 +14,28 @@ app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_methods=["*"], all
 TMP = Path(os.environ.get("TMPDIR", "/tmp")) / "vd"
 TMP.mkdir(parents=True, exist_ok=True)
 
-YTDLP_BASE = [
-    "yt-dlp",
-    "--no-playlist",
-    "--no-warnings",
-    "--js-runtimes", "deno:/usr/local/bin/deno",
-    "--extractor-args", "youtube:player_client=mweb,web_safari,ios;player_skip=webpage,configs",
-]
+PROXY = os.environ.get("PROXY_URL", "").strip()
+
+def ytdlp_base(use_cookies: bool):
+    cmd = [
+        "yt-dlp",
+        "--no-playlist",
+        "--no-warnings",
+        "--js-runtimes", "deno:/usr/local/bin/deno",
+    ]
+    # With real cookies prefer default/web clients; without cookies try mobile clients.
+    if use_cookies:
+        cmd += ["--extractor-args", "youtube:player_client=web,web_safari,mweb"]
+    else:
+        cmd += ["--extractor-args", "youtube:player_client=mweb,web_safari,ios;player_skip=webpage,configs"]
+    if PROXY:
+        cmd += ["--proxy", PROXY]
+    return cmd
 
 
 @app.get("/health")
 def health():
-    return {"ok": True}
+    return {"ok": True, "proxy": bool(PROXY)}
 
 
 @app.get("/debug/session")
@@ -61,8 +71,8 @@ def _cookie_file(session: str | None):
 @app.get("/info")
 def info(url: str = Query(...), session: str | None = Query(None)):
     try:
-        cmd = list(YTDLP_BASE)
         cf = _cookie_file(session)
+        cmd = ytdlp_base(bool(cf))
         if cf:
             cmd += ["--cookies", cf]
         cmd += ["--dump-single-json", url]
@@ -106,8 +116,8 @@ def download(url: str = Query(...), format: str = Query("best[ext=mp4]/best"), s
     # Download+merge on server then return file. Simple and reliable for iPad client.
     out_id = uuid.uuid4().hex[:12]
     out_tpl = str(TMP / f"{out_id}.%(ext)s")
-    cmd = list(YTDLP_BASE)
     cf = _cookie_file(session)
+    cmd = ytdlp_base(bool(cf))
     if cf:
         cmd += ["--cookies", cf]
     cmd += [
