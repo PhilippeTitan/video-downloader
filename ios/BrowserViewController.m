@@ -1685,11 +1685,11 @@ static NSString *const kVDPlayerUA =
         for (NSUInteger i = 0; i < total; i++) {
             if ([self2.hlsCancelled containsObject:jobId]) { failed = YES; break; }
             @autoreleasepool {
-                NSError *segErr = nil;
                 NSMutableURLRequest *req = [NSMutableURLRequest requestWithURL:segments[i]];
                 [req setValue:@"Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.7 Safari/605.1.15" forHTTPHeaderField:@"User-Agent"];
                 if ([self2 activeTab].URL.absoluteString) { [req setValue:[self2 activeTab].URL.absoluteString forHTTPHeaderField:@"Referer"]; }
-                __block NSData *data = nil; __block NSError *segErr = nil;
+                __block NSData *data = nil;
+                __block NSError *segErr = nil;
                 dispatch_semaphore_t sem = dispatch_semaphore_create(0);
                 [[[NSURLSession sharedSession] dataTaskWithRequest:req completionHandler:^(NSData *d, NSURLResponse *resp, NSError *e){ data=d; segErr=e; dispatch_semaphore_signal(sem);} ] resume];
                 dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(60*NSEC_PER_SEC)));
