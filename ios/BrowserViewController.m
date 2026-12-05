@@ -1776,7 +1776,38 @@ static NSString *const kVDPlayerUA =
         if ([self activeTab].URL.absoluteString) {
             [req setValue:[self activeTab].URL.absoluteString forHTTPHeaderField:@"Referer"];
         }
-        task = [self.downloadSession downloadTaskWithRequest:req];
+        __weak typeof(self) weakSelf = self;
+        WKHTTPCookieStore *store = WKWebsiteDataStore.defaultDataStore.httpCookieStore;
+        [store getAllCookies:^(NSArray<NSHTTPCookie *> *cookies) {
+            __strong typeof(self) self2 = weakSelf;
+            if (!self2) return;
+            NSMutableArray<NSString *> *parts = [NSMutableArray array];
+            NSString *host = url.host ?: @"";
+            for (NSHTTPCookie *c in cookies) {
+                if (!c.name.length || !c.value.length) continue;
+                NSString *domain = c.domain ?: @"";
+                if (host.length && domain.length) {
+                    NSString *trim = [domain hasPrefix:@"."] ? [domain substringFromIndex:1] : domain;
+                    if (![host hasSuffix:trim] && ![host isEqualToString:trim]) continue;
+                }
+                [parts addObject:[NSString stringWithFormat:@"%@=%@", c.name, c.value]];
+            }
+            if (parts.count) {
+                [req setValue:[parts componentsJoinedByString:@"; "] forHTTPHeaderField:@"Cookie"];
+            }
+            dispatch_async(dispatch_get_main_queue(), ^{
+                NSURLSessionDownloadTask *t = [self2.downloadSession downloadTaskWithRequest:req];
+                t.taskDescription = jobId;
+                self2.taskJobMap[@(t.taskIdentifier)] = jobId;
+                self2.jobTaskMap[jobId] = t;
+                self2.lastTickAt[jobId] = nil;
+                self2.lastTickBytes[jobId] = nil;
+                self2.lastSpeed[jobId] = nil;
+                [self2 localPushLog:[NSString stringWithFormat:@"dl: task started id=%@ ext=%@ hasResume=NO cookies=%lu", jobId, useExt, (unsigned long)parts.count]];
+                [t resume];
+            });
+        }];
+        return;
     }
 
     task.taskDescription = jobId;   // survives relaunch for rehydration
@@ -1785,7 +1816,7 @@ static NSString *const kVDPlayerUA =
     self.lastTickAt[jobId] = nil;
     self.lastTickBytes[jobId] = nil;
     self.lastSpeed[jobId] = nil;
-    [self localPushLog:[NSString stringWithFormat:@"dl: task started id=%@ ext=%@ hasResume=%@", jobId, useExt, resumeData.length ? @"YES" : @"NO"]];
+    [self localPushLog:[NSString stringWithFormat:@"dl: task started id=%@ ext=%@ hasResume=YES", jobId, useExt]];
     [task resume];
 }
 
