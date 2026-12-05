@@ -137,7 +137,7 @@ static NSInteger const kVDLocalAPIPort = 8123;
 - (void)refreshRailChrome;
 - (void)startLocalAPI;
 - (void)stopLocalAPI;
-- (void)localServeClientFd:(int)clientFd;
+- (BOOL)localServeClientFd:(int)clientFd;
 - (void)localWriteResponse:(int)fd status:(NSString *)status body:(NSData *)body;
 - (NSDictionary *)localHandleMethod:(NSString *)method path:(NSString *)path body:(NSString *)body;
 - (void)localEvalInWebView:(WKWebView *)web code:(NSString *)code;
@@ -1102,6 +1102,7 @@ static NSString *const kVDPlayerUA =
             return;
         }
         // Page refused or the script failed — still try the native POST.
+        [strongSelf localPushLog:[NSString stringWithFormat:@"analyze: page path no stream (status=%@ reason=%@ err=%@) -> native", status ?: @"nil", reason ?: @"nil", error.localizedDescription ?: @"nil"]];
         [strongSelf analyzeWithNativeRequest:videoId requestId:requestId];
     }];
 }
@@ -1398,6 +1399,7 @@ static NSString *const kVDPlayerUA =
     // The detached extract page just came up: queued analyses can run now.
     if (webView == self.extractWeb) {
         self.extractReady = YES;
+        [self localPushLog:[NSString stringWithFormat:@"extractWeb: ready (%@)", webView.URL.absoluteString ?: @""]];
         [self flushPendingAnalyze];
         return;
     }
@@ -1988,8 +1990,8 @@ static NSString *const kVDPlayerUA =
                 if (self.localServerStopped) break;
                 continue;
             }
-            [self localServeClientFd:client];
-            close(client);
+            BOOL shouldClose = [self localServeClientFd:client];
+            if (shouldClose) close(client);
         }
     });
 }
@@ -2001,7 +2003,7 @@ static NSString *const kVDPlayerUA =
     if (fd >= 0) close(fd);
 }
 
-- (void)localServeClientFd:(int)clientFd {
+- (BOOL)localServeClientFd:(int)clientFd {
     NSMutableData *buf = [NSMutableData dataWithCapacity:1024];
     BOOL settled = NO;
     while (!settled) {
@@ -2040,11 +2042,12 @@ static NSString *const kVDPlayerUA =
             self.localEvalFd = clientFd;
         }
         NSDictionary *resp = [self localHandleMethod:method path:path body:bodyStr];
-        if (!resp) return;
+        if (!resp) return NO;
         NSData *jsonData = [NSJSONSerialization dataWithJSONObject:resp[@"json"] options:0 error:NULL];
         [self localWriteResponse:clientFd status:resp[@"status"] body:jsonData];
         settled = YES;
     }
+    return YES;
 }
 
 - (void)localWriteResponse:(int)fd status:(NSString *)status body:(NSData *)body {
