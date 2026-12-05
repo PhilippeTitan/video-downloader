@@ -84,6 +84,14 @@ button:focus-visible {
   to { opacity: 1; transform: none; }
 }
 
+/* Tab-switcher card entrance. Mounts once, staggers via animation-delay, and
+   runs entirely on the compositor — the old version re-rendered the whole
+   switcher 33 times a second just to advance a counter. */
+@keyframes vdPopIn {
+  from { opacity: 0; transform: translateY(16px) scale(.82); }
+  to { opacity: 1; transform: none; }
+}
+
 @keyframes vdsh {
   from { background-position: 0 0; }
   to { background-position: -200% 0; }

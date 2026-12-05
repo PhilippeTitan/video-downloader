@@ -89,6 +89,21 @@ Apple ID at install time. That is expected, not a bug.
   plain, un-ciphered URLs when executed in the page's content world with
   `credentials:'include'` — the gate is the missing session, not the IP. Native
   POST is only the fallback (`analyzeWithNativeRequest:`).
+- **The UI's animations are CSS, not React state.** Overlays (`sw`, `tm`, `hm`,
+  `pm`, `adding`, `dw`) mount on their boolean and animate with a `transition`
+  on `opacity`/`transform`; their `*p` fields are only ever 0 or 1, flipped in
+  `syncFades()`. Two rules that bit us:
+  - The mount condition must be `open || prog > 0 || fadeOut === key`. If it is
+    just `open`, the node unmounts on the same commit that would fade it, and
+    the close looks instant.
+  - Do NOT use `requestAnimationFrame` to set the start value for the enter
+    transition: rAF is throttled whenever the view is not foreground (which a
+    `WKWebView` in this app frequently is), so the flip lands hundreds of ms
+    late. Read `document.body.offsetHeight` to flush the painted start state,
+    then `setState` the end value.
+  - Per-frame `setState` re-creates ~4,600 lines of JSX. Anything that runs
+    every frame must write to the DOM directly (like the marquee) or be a CSS
+    transition — never a `setState` in the tick.
 
 ## Repo layout
 

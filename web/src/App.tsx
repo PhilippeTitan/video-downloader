@@ -150,6 +150,9 @@ interface AppState {
   hop: number
   screen: 'browse' | 'down' | 'lib'
   sheet: boolean
+  /** Which overlay is playing its close transition right now (its open flag is
+   *  already false, so it stays mounted until the CSS fade finishes). */
+  fadeOut: string
   fmt: string
   jobs: JobItem[]
   playing: string
@@ -377,7 +380,58 @@ export default class App extends React.Component<{}, AppState> {
   lastPaneKey = ''
   paneSig = ''
   lastRailKey = ''
+  /** The overlays whose in/out is now a CSS transition rather than a React
+   *  interpolation: their boolean opens/closes them, their `*p` field is only
+   *  ever 0 or 1, and the browser animates the gap on the compositor thread.
+   *  Each entry: the open flag, the progress field its styles read, and how
+   *  long the close transition runs before the node may unmount. */
+  static fades: Array<{ open: keyof AppState; prog: keyof AppState; ms: number }> = [
+    { open: 'sw', prog: 'swp', ms: 240 },
+    { open: 'tm', prog: 'tmp', ms: 180 },
+    { open: 'hm', prog: 'hmp', ms: 180 },
+    { open: 'pm', prog: 'pmp', ms: 180 },
+    { open: 'adding', prog: 'mp', ms: 220 },
+    { open: 'dw', prog: 'dwp', ms: 260 },
+  ]
+
+  /** Drive every overlay's CSS enter/exit from its boolean.
+   *
+   *  Why two frames to open: the node has to be painted once in its "closed"
+   *  state, otherwise the browser has no start value and the transition is
+   *  skipped. Why a timer to close: the node must stay mounted while it fades,
+   *  and the mount condition is `open || prog > 0`.
+   */
+  syncFades(prev: AppState) {
+    const cur = this.state
+    for (const f of App.fades) {
+      const was = Boolean(prev[f.open])
+      const now = Boolean(cur[f.open])
+      const key = String(f.open)
+      if (now && !was) {
+        // The node just mounted painted at 0. Flush the DOM so the browser has
+        // that as the transition's start value, then set 1 — one commit later
+        // the browser animates 0 -> 1. (A requestAnimationFrame two-step would
+        // be throttled whenever the view is not foreground, which is exactly
+        // when a WKWebView in this app often is.)
+        void document.body.offsetHeight
+        this.setState({ [f.prog]: 1, ...(this.state.fadeOut ? { fadeOut: '' } : {}) } as any)
+      } else if (!now && was) {
+        // Stay mounted (fadeOut keeps the node alive) while opacity/transform
+        // animate to their closed values, then unmount. Setting both fields in
+        // one commit is safe: the page is ALREADY painted at the open values,
+        // so the browser still has a start value to animate from.
+        this.setState({ [f.prog]: 0, fadeOut: key } as any)
+        window.setTimeout(() => {
+          if (this.state[f.open] || this.state.fadeOut !== key) return
+          this.setState({ [f.prog]: 0, fadeOut: '' } as any)
+        }, f.ms + 60)
+      }
+    }
+  }
+
   lastTickAt = 0
+  lastLoopAt = 0
+  tickRaf = 0
   sheetRef = React.createRef<HTMLElement>()
   sheetSyncTimer: number | null = null
 
@@ -393,7 +447,10 @@ export default class App extends React.Component<{}, AppState> {
       s.sw || s.swp > 0 ||
       s.tm || s.tmp > 0 ||
       s.nz ||
-      s.adding || s.mp > 0
+      s.adding || s.mp > 0 ||
+      // An overlay playing its close transition still covers the slot, so the
+      // native page must stay parked until it has actually gone.
+      s.fadeOut !== ''
     )
     const phase = s.seq?.phase
     const rdown = phase === 'rdown'
@@ -599,6 +656,7 @@ export default class App extends React.Component<{}, AppState> {
       hop: 0,
       screen: 'browse',
       sheet: false,
+      fadeOut: '',
       fmt: 'v720',
       jobs: [],
       playing: '',
@@ -1186,7 +1244,11 @@ export default class App extends React.Component<{}, AppState> {
       })
     })
 
-    this.tick = setInterval(() => {
+    // Animation loop. Was a 30 ms timer (an awkward ~33 fps cadence that never
+    // lines up with the display); now a self-scheduling rAF gate. The 30 ms
+    // gate is kept because the remaining choreography (search sequence, new-tab
+    // zoom) expresses its steps in ticks, not milliseconds.
+    const pumpTick = () => {
       const s = this.state
       const up: Partial<AppState> = {}
       // Time-based progression: a heavy page (YouTube) can starve this
@@ -1197,14 +1259,10 @@ export default class App extends React.Component<{}, AppState> {
       const now = Date.now()
       const dt = Math.min(90, now - (this.lastTickAt || now))
       this.lastTickAt = now
-      if (s.adding && s.mp < 1) up.mp = Math.min(1, s.mp + 0.14)
-      if (s.sw && s.swp < 1) up.swp = Math.min(1, s.swp + 0.14)
-      if (s.sw) up.swt = Math.min(6000, s.swt + 30)
-      else if (s.swp === 0 && s.swt) up.swt = 0
-      if (!s.sw && s.swp > 0) up.swp = Math.max(0, s.swp - 0.14)
-      if (!s.adding && s.mp > 0) {
-        up.mp = Math.max(0, s.mp - 0.12)
-        if (up.mp === 0 && this.pending) {
+      // The add-favorite modal commits its favorite once its close transition
+      // has finished (this used to be the `mp` interpolator's last tick).
+      if (!s.adding && !s.fadeOut && this.pending && s.mp === 0) {
+        {
           const fw = s.favs.length * 120
           const o = this.norm(this.fxVis, fw)
           const idx = Math.floor(((((234 - o) % fw) + fw) % fw) / 120) % s.favs.length
@@ -1384,53 +1442,14 @@ export default class App extends React.Component<{}, AppState> {
           if (v === 0) up.tsph = ''
         }
       }
-      if (s.caOn) {
-        const v = Math.min(1, s.cax + 0.08)
-        up.cax = v
-        if (v >= 1) {
-          up.caOn = false
-          up.cax = 0
-          up.tabs = [{ id: Date.now(), text: '', priv: false }]
-          up.ci = 0
-          up.cpriv = false
-          this.pos = {}
-          this.pp = []
-          this.liveShellTabs.clear()
-        }
-      }
       if (s.cl) {
-        const p = Math.min(1, s.cf + 0.09)
-        up.cf = p
-        if (p >= 1) {
-          const f = this.afterClose
-          this.afterClose = null
-          up.cl = null
-          up.cf = 0
-          if (f) f()
-        }
+        // Closing a tab fades its card with a CSS transition; dropTabById
+        // schedules the actual removal when that transition ends.
       }
       {
-        const vis = s.sw || s.swp > 0
-        let moving = false
-        this.ids(s).forEach((id, i) => {
-          const [tx, ty] = this.xy(i)
-          const q = this.pos[id]
-          if (!q) {
-            this.pos[id] = { x: tx, y: ty }
-            return
-          }
-          const dx = tx - q.x
-          const dy = ty - q.y
-          if (vis && Math.abs(dx) + Math.abs(dy) > 0.5) {
-            q.x += dx * 0.2
-            q.y += dy * 0.2
-            moving = true
-          } else {
-            q.x = tx
-            q.y = ty
-          }
-        })
-        if (moving) up.pt = Date.now()
+        // The switcher's pills/cards all animate with CSS (transition on
+        // opacity/transform), so there is no per-frame layout pass here any
+        // more. `vf` only exists to keep the marquee's own timing honest.
       }
       if (s.nz) {
         if (s.nzph === 'zoom') {
@@ -1467,21 +1486,33 @@ export default class App extends React.Component<{}, AppState> {
         // Mockup: house icon stays through rdown/rup, morphs back to the
         // hamburger during rfade (hT only flips on home / rfade).
         const hT = s.screen === 'browse' && !s.webviewSrc && (!s.seq || s.seq.phase === 'rfade') ? 1 : 0
-        if (s.hb !== hT) up.hb = hT > s.hb ? Math.min(1, s.hb + 0.1) : Math.max(0, s.hb - 0.1)
+        // Binary now: the icon cross-fade is a CSS transition on these two
+        // layers, so the tick only has to flip the endpoint once.
+        if (s.hb !== hT) up.hb = hT
         const pT = s.cpriv ? 1 : 0
-        if (s.pv !== pT) up.pv = pT > s.pv ? Math.min(1, s.pv + 0.08) : Math.max(0, s.pv - 0.08)
-        if (s.dw && s.dwp < 1) up.dwp = Math.min(1, s.dwp + 0.12)
-        else if (!s.dw && s.dwp > 0) up.dwp = Math.max(0, s.dwp - 0.12)
+        if (s.pv !== pT) up.pv = pT
       }
       if (marqueeMoved) this.applyStripTransforms()
       if (Object.keys(up).length) this.setState(up as any)
-    }, 30)
+    }
+    // Self-scheduling: rAF keeps the loop vsync-aligned (on a 120 Hz iPad the
+    // old timer fired between frames), the gate keeps the tick cadence the
+    // tick-based choreography was tuned for.
+    const loop = () => {
+      this.tickRaf = requestAnimationFrame(loop)
+      const now = Date.now()
+      if (now - this.lastLoopAt < 30) return
+      this.lastLoopAt = now
+      pumpTick()
+    }
+    this.tickRaf = requestAnimationFrame(loop)
 
     // Align the shell's tab mirror (ids, order, active) before first paint.
     this.pushTabSync()
   }
 
   componentDidUpdate(_prevProps: {}, prevState: AppState) {
+    this.syncFades(prevState)
     const prevPhase = prevState.seq?.phase ?? 'none'
     const phase = this.state.seq?.phase ?? 'none'
     if (prevPhase !== phase) {
@@ -1560,7 +1591,7 @@ export default class App extends React.Component<{}, AppState> {
     if (this.sheetSyncTimer) clearTimeout(this.sheetSyncTimer)
     if (this.unsubNav) this.unsubNav()
     clearInterval(this.t)
-    clearInterval(this.tick)
+    if (this.tickRaf) cancelAnimationFrame(this.tickRaf)
     window.removeEventListener('resize', this.handleResize)
     window.removeEventListener('orientationchange', this.handleResize)
     window.removeEventListener('message', this.handleMessage)
@@ -2291,7 +2322,16 @@ export default class App extends React.Component<{}, AppState> {
           ...(effText ? restore(effText, liveUrl) : { seq: null, sp: 0, q: '', webviewSrc: '', webviewUrl: '', detectedVideo: null }),
         } as any)
       }
-      this.setState({ cl: { id: String(id) }, cf: 0 })
+      // 1 = fully faded; the card's own CSS transition does the shrinking, and
+      // the removal lands exactly when it ends. No per-frame interpolation.
+      this.setState({ cl: { id: String(id) }, cf: 1 })
+      window.setTimeout(() => {
+        if (!this.afterClose) return
+        const f = this.afterClose
+        this.afterClose = null
+        this.setState({ cl: null, cf: 0 } as any)
+        f()
+      }, 220)
     }
 
     const closeCurrent = () => {
@@ -2308,19 +2348,27 @@ export default class App extends React.Component<{}, AppState> {
     const closeAll = () => {
       if (busy || (!s.tabs.length && !pageUp)) return
       if (pageUp && s.screen === 'browse')
-        this.setState({ caOn: true, cax: 0, seq: { ...s.seq!, phase: 'rdown' }, sp: 0 })
-      else this.setState({ caOn: true, cax: 0 })
+        this.setState({ caOn: true, cax: 1, seq: { ...s.seq!, phase: 'rdown' }, sp: 0 })
+      else this.setState({ caOn: true, cax: 1 })
+      // The pills fade out on the CSS transition; the reset happens when it has
+      // played (this used to be the cax interpolator's final tick).
+      window.setTimeout(() => {
+        this.pos = {}
+        this.pp = []
+        this.liveShellTabs.clear()
+        this.setState({ caOn: false, cax: 0, tabs: [{ id: Date.now(), text: '', priv: false }], ci: 0, cpriv: false })
+      }, 220)
     }
 
     const closeSw = () => this.setState({ sw: false })
-    const pop = (i: number) => {
-      const c = Math.max(0, Math.min(1, (s.swt - 140 - i * 110) / 260))
-      const e = 1 - Math.pow(1 - c, 3)
-      return {
-        opacity: e,
-        transform: `translateY(${Math.round((1 - e) * 16)}px) scale(${(0.82 + 0.18 * e).toFixed(3)})`,
-      }
-    }
+    // Cards used to pop in from a `swt` counter driven by the 30 ms tick: the
+    // whole switcher re-rendered ~33x/s just to advance a stagger. Now each
+    // card mounts once and the stagger is `animation-delay` — compositor work,
+    // zero React work.
+    const pop = (i: number) => ({
+      animation: 'vdPopIn 0.26s cubic-bezier(0.16, 1, 0.3, 1) both',
+      animationDelay: `${i * 110}ms`,
+    })
 
     const addFromSw = (e: React.MouseEvent) => {
       if (s.nz) return
@@ -2483,8 +2531,7 @@ export default class App extends React.Component<{}, AppState> {
 
     const swk = this.swScale()
     const tabView = tabCards.map((c, i) => {
-      const [tx, ty] = this.xy(i)
-      const q = this.pos[c.id] || { x: tx, y: ty }
+      const [q_x, q_y] = this.xy(i)
       const isMine = !!s.cl && s.cl.id === c.id
       const fo = isMine ? 1 - s.cf : 1
       const sc = isMine ? 1 - 0.08 * s.cf : 1
@@ -2496,17 +2543,18 @@ export default class App extends React.Component<{}, AppState> {
           top: 0,
           width: Math.round(360 * swk),
           opacity: Number(fo.toFixed(3)),
-          transform: `translate(${q.x.toFixed(1)}px,${q.y.toFixed(1)}px) scale(${sc.toFixed(3)})`,
+          // Position snaps to the grid slot; CSS carries it there. The old
+          // per-tick spring re-rendered the whole switcher on every frame.
+          transform: `translate(${q_x}px,${q_y}px) scale(${sc.toFixed(3)})`,
+          transition: 'transform 0.28s cubic-bezier(0.16, 1, 0.3, 1), opacity 0.2s ease',
+          willChange: 'transform',
           pointerEvents: isMine ? ('none' as const) : ('auto' as const),
         },
       }
     })
 
     const gridH = Math.round(
-      Math.max(
-        0,
-        ...tabCards.map((c, i) => (this.pos[c.id] ? this.pos[c.id].y : this.xy(i)[1]) + 528 * swk),
-      ),
+      Math.max(0, ...tabCards.map((_c, i) => this.xy(i)[1] + 528 * swk)),
     )
 
     const nT = allTabs.length
@@ -2741,15 +2789,19 @@ export default class App extends React.Component<{}, AppState> {
       inset: 0,
       opacity: Number(s.hb.toFixed(2)),
       transform: `scale(${(0.7 + 0.3 * s.hb).toFixed(3)})`,
+      transition: 'opacity 0.18s ease, transform 0.18s ease',
     }
     const hhStyle: React.CSSProperties = {
       position: 'absolute',
       inset: 0,
       opacity: Number((1 - s.hb).toFixed(2)),
       transform: `scale(${(0.7 + 0.3 * (1 - s.hb)).toFixed(3)})`,
+      transition: 'opacity 0.18s ease, transform 0.18s ease',
     }
     const dwStyle: React.CSSProperties = {
       transform: `translateX(${Math.round(-340 * (1 - ez(s.dwp)))}px)`,
+      transition: 'transform 0.26s cubic-bezier(0.16, 1, 0.3, 1)',
+      willChange: 'transform',
     }
 
     const barOf = (pct: number) => ({
@@ -2854,6 +2906,7 @@ export default class App extends React.Component<{}, AppState> {
                             flexDirection: 'column',
                             gap: 32,
                             opacity: (1 - s.pv).toFixed(3),
+                        transition: 'opacity 0.2s ease',
                             pointerEvents: s.pv < 0.5 ? 'auto' : 'none',
                           }}
                         >
@@ -3166,7 +3219,7 @@ export default class App extends React.Component<{}, AppState> {
                         </div>
 
                         {/* Private Browsing Badge Overlay */}
-                        <div style={{ position: 'absolute', inset: 0, opacity: s.pv.toFixed(3), pointerEvents: 'none' }}>
+                        <div style={{ position: 'absolute', inset: 0, opacity: s.pv.toFixed(3), pointerEvents: 'none', transition: 'opacity 0.2s ease' }}>
                           <div
                             style={{
                               boxSizing: 'border-box',
@@ -5024,7 +5077,7 @@ export default class App extends React.Component<{}, AppState> {
                   </div>
 
                   {/* Recently Visited Dropdown Menu */}
-                  {s.hm && (
+                  {(s.hm || s.hmp > 0 || s.fadeOut === 'hm') && (
                     <>
                       <div onClick={() => this.setState({ hm: false })} style={{ position: 'absolute', inset: 0 }} />
                       <div
@@ -5041,6 +5094,8 @@ export default class App extends React.Component<{}, AppState> {
                           boxShadow: '0 16px 40px rgba(0,0,0,.55),inset 0 0 0 1px #2d3144',
                           opacity: s.hmp,
                           transform: `translateY(${Math.round((1 - s.hmp) * -8)}px) scale(${(0.96 + 0.04 * s.hmp).toFixed(3)})`,
+                          transition: 'opacity 0.18s ease, transform 0.18s cubic-bezier(0.16, 1, 0.3, 1)',
+                          willChange: 'opacity, transform',
                           transformOrigin: 'top right',
                           display: 'flex',
                           flexDirection: 'column',
@@ -5471,7 +5526,7 @@ export default class App extends React.Component<{}, AppState> {
               )}
 
               {/* Tab Quick Action Popover Menu (showTm) */}
-              {(s.tm || s.tmp > 0) && (
+              {(s.tm || s.tmp > 0 || s.fadeOut === 'tm') && (
                 <>
                   <div onClick={() => this.setState({ tm: false, tmc: false })} style={{ position: 'absolute', inset: 0 }} />
                   <div
@@ -5487,6 +5542,8 @@ export default class App extends React.Component<{}, AppState> {
                       boxShadow: '0 16px 40px rgba(0,0,0,.55),inset 0 0 0 1px #2d3144',
                       opacity: s.tmp,
                       transform: `translateY(${Math.round((1 - s.tmp) * -8)}px) scale(${(0.96 + 0.04 * s.tmp).toFixed(3)})`,
+                      transition: 'opacity 0.18s ease, transform 0.18s cubic-bezier(0.16, 1, 0.3, 1)',
+                      willChange: 'opacity, transform',
                       transformOrigin: '250px 0',
                       display: 'flex',
                       flexDirection: 'column',
@@ -5851,7 +5908,7 @@ export default class App extends React.Component<{}, AppState> {
               )}
 
               {/* Tab Switcher Overlay (showSw) */}
-              {(s.sw || s.swp > 0) && (
+              {(s.sw || s.swp > 0 || s.fadeOut === 'sw') && (
                 <div
                   data-swroot="1"
                   style={{
@@ -5862,6 +5919,8 @@ export default class App extends React.Component<{}, AppState> {
                     WebkitBackdropFilter: 'blur(22px)',
                     opacity: s.swp,
                     transform: `scale(${0.96 + 0.04 * s.swp})`,
+                    transition: 'opacity 0.24s ease, transform 0.24s cubic-bezier(0.16, 1, 0.3, 1)',
+                    willChange: 'opacity, transform',
                     display: 'flex',
                     flexDirection: 'column',
                     padding: '72px 28px 0',
@@ -5912,7 +5971,7 @@ export default class App extends React.Component<{}, AppState> {
                               <path d="M6 9l6 6 6-6" />
                             </svg>
                           </button>
-                          {s.pm && (
+                          {(s.pm || s.pmp > 0 || s.fadeOut === 'pm') && (
                             <div
                               style={{
                                 position: 'absolute',
@@ -5926,6 +5985,8 @@ export default class App extends React.Component<{}, AppState> {
                                 boxShadow: '0 16px 40px rgba(0,0,0,.55),inset 0 0 0 1px #2d3144',
                                 opacity: s.pmp,
                                 transform: `translateY(${Math.round((1 - s.pmp) * -6)}px) scale(${(0.96 + 0.04 * s.pmp).toFixed(3)})`,
+                                transition: 'opacity 0.18s ease, transform 0.18s cubic-bezier(0.16, 1, 0.3, 1)',
+                                willChange: 'opacity, transform',
                                 transformOrigin: '80% 0',
                                 display: 'flex',
                                 flexDirection: 'column',
@@ -6101,9 +6162,9 @@ export default class App extends React.Component<{}, AppState> {
               )}
 
               {/* Side Menu Drawer (dw) */}
-              {(s.dw || s.dwp > 0) && (
+              {(s.dw || s.dwp > 0 || s.fadeOut === 'dw') && (
                 <>
-                  <div onClick={() => this.setState({ dw: false })} style={{ position: 'absolute', inset: 0, background: 'rgba(0,0,0,.55)', opacity: s.dwp, zIndex: 60 }} />
+                  <div onClick={() => this.setState({ dw: false })} style={{ position: 'absolute', inset: 0, background: 'rgba(0,0,0,.55)', opacity: s.dwp, zIndex: 60, transition: 'opacity 0.26s ease' }} />
                   <aside
                     aria-label="Menu"
                     style={{
@@ -6210,9 +6271,9 @@ export default class App extends React.Component<{}, AppState> {
               )}
 
               {/* Add Favorite Modal */}
-              {(s.adding || s.mp > 0) && (
+              {(s.adding || s.mp > 0 || s.fadeOut === 'adding') && (
                 <div style={{ position: 'absolute', inset: 0, display: 'flex', alignItems: 'center', justifyContent: 'center', zIndex: 110 }}>
-                  <div onClick={() => this.setState({ adding: false })} style={{ position: 'absolute', inset: 0, background: 'rgba(0,0,0,.65)', opacity: s.mp }} />
+                  <div onClick={() => this.setState({ adding: false })} style={{ position: 'absolute', inset: 0, background: 'rgba(0,0,0,.65)', opacity: s.mp, transition: 'opacity 0.22s ease' }} />
                   <div
                     role="dialog"
                     aria-label="Add a favorite"
@@ -6229,6 +6290,8 @@ export default class App extends React.Component<{}, AppState> {
                       boxShadow: '0 24px 80px rgba(0,0,0,.6)',
                       opacity: s.mp,
                       transform: `scale(${0.9 + 0.1 * (1 - Math.pow(1 - s.mp, 3))})`,
+                      transition: 'opacity 0.22s ease, transform 0.24s cubic-bezier(0.16, 1, 0.3, 1)',
+                      willChange: 'opacity, transform',
                     }}
                   >
                     <div style={{ fontSize: 22, fontWeight: 700 }}>Add a favorite</div>
