@@ -1,0 +1,91 @@
+﻿import os
+import subprocess
+import tempfile
+import uuid
+from pathlib import Path
+from urllib.parse import quote
+
+from fastapi import FastAPI, HTTPException, Query
+from fastapi.responses import FileResponse, JSONResponse
+
+app = FastAPI()
+TMP = Path(os.environ.get("TMPDIR", "/tmp")) / "vd"
+TMP.mkdir(parents=True, exist_ok=True)
+
+
+@app.get("/health")
+def health():
+    return {"ok": True}
+
+
+@app.get("/info")
+def info(url: str = Query(...)):
+    try:
+        cmd = [
+            "yt-dlp",
+            "--no-playlist",
+            "--dump-single-json",
+            "--no-warnings",
+            "--js-runtimes", "deno:/usr/local/bin/deno",
+            url,
+        ]
+        p = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
+        if p.returncode != 0:
+            return JSONResponse({"ok": False, "error": (p.stderr or p.stdout)[-2000:]}, status_code=502)
+        import json
+        j = json.loads(p.stdout)
+        fmts = []
+        for f in (j.get("formats") or []):
+            if not f.get("url"):
+                continue
+            fmts.append({
+                "format_id": f.get("format_id"),
+                "ext": f.get("ext"),
+                "height": f.get("height"),
+                "acodec": f.get("acodec"),
+                "vcodec": f.get("vcodec"),
+                "fps": f.get("fps"),
+                "tbr": f.get("tbr"),
+                "filesize": f.get("filesize") or f.get("filesize_approx"),
+                "format_note": f.get("format_note"),
+                "protocol": f.get("protocol"),
+                "has_audio": f.get("acodec") not in (None, "none"),
+                "has_video": f.get("vcodec") not in (None, "none"),
+            })
+        return {
+            "ok": True,
+            "id": j.get("id"),
+            "title": j.get("title"),
+            "thumbnail": j.get("thumbnail"),
+            "duration": j.get("duration"),
+            "formats": fmts[-60:],
+        }
+    except Exception as e:
+        return JSONResponse({"ok": False, "error": str(e)}, status_code=500)
+
+
+@app.get("/download")
+def download(url: str = Query(...), format: str = Query("best[ext=mp4]/best")):
+    # Download+merge on server then return file. Simple and reliable for iPad client.
+    out_id = uuid.uuid4().hex[:12]
+    out_tpl = str(TMP / f"{out_id}.%(ext)s")
+    cmd = [
+        "yt-dlp",
+        "--no-playlist",
+        "--no-warnings",
+        "--js-runtimes", "deno:/usr/local/bin/deno",
+        "-f", format,
+        "--merge-output-format", "mp4",
+        "-o", out_tpl,
+        url,
+    ]
+    p = subprocess.run(cmd, capture_output=True, text=True, timeout=300)
+    if p.returncode != 0:
+        raise HTTPException(status_code=502, detail=(p.stderr or p.stdout)[-4000:])
+    # find output file
+    files = list(TMP.glob(f"{out_id}.*"))
+    if not files:
+        raise HTTPException(status_code=500, detail="no output file")
+    f = max(files, key=lambda x: x.stat().st_size)
+    name = f.name
+    return FileResponse(str(f), media_type="application/octet-stream", filename=name)
