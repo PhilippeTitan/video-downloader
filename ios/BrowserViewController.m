@@ -1846,7 +1846,9 @@ static NSString *const kVDPlayerUA =
     struct sockaddr_in addr;
     memset(&addr, 0, sizeof(addr));
     addr.sin_family = AF_INET;
-    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    // Bind on all interfaces so the PC can reach the API over Wi-Fi/LAN (the
+    // device's IP). Loopback-only would make it unreachable from the PC.
+    addr.sin_addr.s_addr = htonl(INADDR_ANY);
     addr.sin_port = htons((uint16_t)kVDLocalAPIPort);
     if (bind(fd, (struct sockaddr *)&addr, sizeof(addr)) < 0) { close(fd); return; }
     if (listen(fd, 8) < 0) { close(fd); return; }
