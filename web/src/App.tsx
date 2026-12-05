@@ -3265,7 +3265,7 @@ export default class App extends React.Component<{}, AppState> {
                     </div>
                           {/* Recent Searches Section (only rendered when there are searches) */}
                           {rawRecents.length > 0 && (
-                            <div style={{ width: '100%', maxWidth: 560, display: 'flex', flexDirection: 'column', gap: 12 }}>
+                             <div style={{ position: 'absolute', left: 0, right: 0, top: 'calc(50% + 46px)', display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 32, width: '100%', maxWidth: 560, clipPath: `inset(0 0 ${clipBv}px 0)`, opacity: ph === 'rfade' ? s.sp : 1, pointerEvents: sq ? 'none' : 'auto' }}>
                               <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', padding: '0 2px' }}>
                                 <div style={{ fontSize: 13, fontWeight: 600, color: '#9aa3b2' }}>Recent searches</div>
                                 <button
